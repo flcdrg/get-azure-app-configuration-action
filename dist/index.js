@@ -37324,7 +37324,9 @@ function getScope(appConfigEndpoint, appConfigAudience) {
     }
     const hostname = new URL(appConfigEndpoint).hostname;
     const stagingDomain = "appconfig-staging.azure.com";
-    if (hostname.endsWith(`.${stagingDomain}`)) {
+    // Regional staging endpoints use "appconfig-stage" but share the staging audience.
+    const regionalStagingDomain = "appconfig-stage.azure.com";
+    if (hostname.endsWith(`.${stagingDomain}`) || hostname.endsWith(`.${regionalStagingDomain}`)) {
         return `https://${stagingDomain}/.default`;
     }
     const labels = hostname.split(".");
@@ -37541,7 +37543,7 @@ function isCredential(param) {
 function createAppConfiguration(endpointParam, credential, options = {}) {
     const endpointUrl = options.endpoint ?? String(endpointParam);
     const prefixFromOptions = options?.userAgentOptions?.userAgentPrefix;
-    const userAgentInfo = `azsdk-js-app-configuration/1.13.1`;
+    const userAgentInfo = `azsdk-js-app-configuration/1.13.2`;
     const userAgentPrefix = prefixFromOptions
         ? `${prefixFromOptions} azsdk-js-api ${userAgentInfo}`
         : `azsdk-js-api ${userAgentInfo}`;
@@ -39935,7 +39937,7 @@ function appConfigKeyCredentialPolicy(credential, secret) {
 /**
  * @internal
  */
-const packageVersion = "1.13.1";
+const packageVersion = "1.13.2";
 /**
  * @internal
  */
