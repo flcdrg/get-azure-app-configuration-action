@@ -77,12 +77,6 @@ async function discover({ github, context }) {
       })
     );
     prs = prs.filter(pr => pr.head.sha === run.head_sha);
-  } else if (context.eventName === 'pull_request_target') {
-    const { data } = await github.rest.pulls.get({
-      ...repo,
-      pull_number: context.payload.pull_request.number
-    });
-    prs = [data];
   } else if (
     ['push', 'schedule', 'workflow_dispatch'].includes(context.eventName)
   ) {
