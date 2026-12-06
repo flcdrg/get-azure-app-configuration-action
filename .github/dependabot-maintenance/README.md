@@ -202,8 +202,11 @@ Forward only the named private-key secret, never `secrets: inherit`.
 
 Build inputs are `node-version`, `working-directory`, `dist-directory`
 (repository-relative), `build-script`, and `package-script`. Both callers must
-use the same dist directory. npm uses `npm ci`; pnpm uses Corepack and the
-package.json `packageManager` version with `--frozen-lockfile`. Node 24 is the
+use the same dist directory. npm uses `actions/setup-node` and `npm ci`;
+pnpm 11+ uses the pinned `pnpm/setup@v3` action to install the package.json
+`packageManager` version on PATH and set up Node. The action installs dependencies
+with `require-lockfile: true` (`--frozen-lockfile`) and store caching disabled,
+then the workflow runs the build and package scripts with plain `pnpm`. Node 24 is the
 pilot setting; select the version compatible with each consuming repository.
 Yarn, multiple independent bundle roots in one PR, private package credentials,
 merge queues, and other package ecosystems are outside this pilot's scope.

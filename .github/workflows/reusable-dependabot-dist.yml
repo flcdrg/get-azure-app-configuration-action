@@ -46,11 +46,35 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      - name: Detect package manager
+        id: manager
         if: contains(fromJSON('["npm","npm_and_yarn"]'), steps.metadata.outputs.package-ecosystem)
+        working-directory: ${{ inputs.working-directory }}
+        run: |
+          set -euo pipefail
+          manager=$(jq -r '.packageManager // "npm"' package.json)
+          case "$manager" in
+            pnpm@*) echo "name=pnpm" >> "$GITHUB_OUTPUT" ;;
+            npm|npm@*) echo "name=npm" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::error::Only npm and version-pinned pnpm projects are supported"
+              exit 1
+              ;;
+          esac
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: steps.manager.outputs.name == 'npm'
         with:
           node-version: ${{ inputs.node-version }}
           package-manager-cache: false
+
+      - uses: pnpm/setup@731dfb6463bbd11c11fd0ee11fe00ed0e36d48a1 # v3
+        if: steps.manager.outputs.name == 'pnpm'
+        with:
+          runtime: node@${{ inputs.node-version }}
+          working-directory: ${{ inputs.working-directory }}
+          require-lockfile: true
+          cache: false
 
       - name: Install and generate bundle
         if: contains(fromJSON('["npm","npm_and_yarn"]'), steps.metadata.outputs.package-ecosystem)
@@ -58,16 +82,15 @@ jobs:
         env:
           BUILD_SCRIPT: ${{ inputs.build-script }}
           PACKAGE_SCRIPT: ${{ inputs.package-script }}
+          PACKAGE_MANAGER: ${{ steps.manager.outputs.name }}
         run: |
           set -euo pipefail
-          manager=$(node -p "require('./package.json').packageManager || 'npm'")
-          case "$manager" in
-            pnpm@*)
-              corepack pnpm install --frozen-lockfile
-              corepack pnpm run "$BUILD_SCRIPT"
-              corepack pnpm run "$PACKAGE_SCRIPT"
+          case "$PACKAGE_MANAGER" in
+            pnpm)
+              pnpm run "$BUILD_SCRIPT"
+              pnpm run "$PACKAGE_SCRIPT"
               ;;
-            npm|npm@*)
+            npm)
               npm ci
               npm run "$BUILD_SCRIPT"
               npm run "$PACKAGE_SCRIPT"
