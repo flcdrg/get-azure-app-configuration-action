@@ -1,0 +1,89 @@
+name: Reusable Dependabot dist preparation
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        type: string
+        default: '24'
+      working-directory:
+        type: string
+        default: '.'
+      dist-directory:
+        description: Repository-relative directory of generated files
+        type: string
+        default: dist
+      build-script:
+        type: string
+        default: build
+      package-script:
+        type: string
+        default: package
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  bundle:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: contains(fromJSON('["npm","npm_and_yarn"]'), steps.metadata.outputs.package-ecosystem)
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: contains(fromJSON('["npm","npm_and_yarn"]'), steps.metadata.outputs.package-ecosystem)
+        with:
+          node-version: ${{ inputs.node-version }}
+          package-manager-cache: false
+
+      - name: Install and generate bundle
+        if: contains(fromJSON('["npm","npm_and_yarn"]'), steps.metadata.outputs.package-ecosystem)
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+          PACKAGE_SCRIPT: ${{ inputs.package-script }}
+        run: |
+          set -euo pipefail
+          manager=$(node -p "require('./package.json').packageManager || 'npm'")
+          case "$manager" in
+            pnpm@*)
+              corepack pnpm install --frozen-lockfile
+              corepack pnpm run "$BUILD_SCRIPT"
+              corepack pnpm run "$PACKAGE_SCRIPT"
+              ;;
+            npm|npm@*)
+              npm ci
+              npm run "$BUILD_SCRIPT"
+              npm run "$PACKAGE_SCRIPT"
+              ;;
+            *)
+              echo "::error::Only npm and version-pinned pnpm projects are supported"
+              exit 1
+              ;;
+          esac
+
+      - name: Upload complete generated directory
+        if: contains(fromJSON('["npm","npm_and_yarn"]'), steps.metadata.outputs.package-ecosystem)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dependabot-dist-${{ github.event.pull_request.head.sha }}-${{ github.run_attempt }}
+          path: ${{ inputs.dist-directory }}/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3

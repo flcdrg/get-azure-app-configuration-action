@@ -1,39 +1,38 @@
-name: Dependabot auto-merge
-on: pull_request
+name: Dependabot maintenance
 
-# Based on https://docs.github.com/en/code-security/tutorials/secure-your-dependencies/automating-dependabot-with-github-actions#enabling-automerge-on-a-pull-request
+on:
+  workflow_run:
+    workflows: [Dependabot dist preparation]
+    types: [completed]
+  # Metadata only: this workflow never checks out or executes PR code.
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
+  actions: read
 
 jobs:
-  dependabot:
-    runs-on: ubuntu-latest
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'flcdrg/get-azure-app-configuration-action'
-    steps:
-      - name: Dependabot metadata
-        id: metadata
-        uses: dependabot/fetch-metadata@v3.1.0
-        continue-on-error: true # Handle 'PR is not from Dependabot, nothing to do' error quietly
-        with:
-          github-token: '${{ secrets.GITHUB_TOKEN }}'
-      - name: Enable auto-merge for Dependabot PRs
-        if: ${{
-          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
-          steps.metadata.outputs.update-type == 'version-update:semver-minor' ||
-          contains(steps.metadata.outputs.dependency-names, 'actions/checkout') ||
-          contains(steps.metadata.outputs.dependency-names, 'actions/upload-artifact') ||
-          contains(steps.metadata.outputs.dependency-names, 'actions/download-artifact') ||
-          contains(steps.metadata.outputs.dependency-names, 'actions/setup-node') ||
-          contains(steps.metadata.outputs.dependency-names, 'dependabot/fetch-metadata') ||
-          contains(steps.metadata.outputs.dependency-names, 'Azure/login') ||
-          contains(steps.metadata.outputs.dependency-names, 'release-drafter/release-drafter') ||
-          contains(steps.metadata.outputs.dependency-names, 'peter-evans/create-pull-request') ||
-          contains(steps.metadata.outputs.dependency-names, 'actions-tagger/actions-tagger') ||
-          contains(steps.metadata.outputs.dependency-names, 'github/codeql-action')
-          }}
-        run: gh pr merge --auto --merge "$PR_URL"
-        env:
-          PR_URL: ${{github.event.pull_request.html_url}}
-          GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+  maintain:
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    uses: ./.github/workflows/reusable-dependabot-maintenance.yml
+    with:
+      client-id: ${{ vars.DEPENDABOT_MAINTENANCE_APP_CLIENT_ID }}
+      preparation-workflow: dependabot-dist.yml
+      # Preserve the previous patch/minor policy and major-update allowlist.
+      allowed-major-dependencies: >-
+        actions/checkout,actions/upload-artifact,actions/download-artifact,
+        actions/setup-node,dependabot/fetch-metadata,Azure/login,
+        release-drafter/release-drafter,peter-evans/create-pull-request,
+        actions-tagger/actions-tagger,github/codeql-action
+    secrets:
+      app-private-key: ${{ secrets.DEPENDABOT_MAINTENANCE_APP_PRIVATE_KEY }}
