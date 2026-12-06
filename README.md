@@ -83,6 +83,10 @@ Azure App Configuration can reference Key Vault secrets. In order for this to wo
 
 ## Other notes
 
+Maintainers: see [Dependabot bundle maintenance](.github/dependabot-maintenance/README.md)
+for the reusable GitHub App workflows that rebuild committed `dist/` files,
+keep dependency PRs up to date, and retain the repository's auto-merge policy.
+
 Create a new service principal with contributor access to a resource group.
 
 ```powershell
