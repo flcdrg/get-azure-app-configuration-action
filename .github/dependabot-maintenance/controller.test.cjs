@@ -16,10 +16,12 @@ const appSlug = 'maintenance-app';
 const appLogin = `${appSlug}[bot]`;
 const initialTestEnvironment = {
   APP_SLUG: process.env.APP_SLUG,
-  PR_NUMBER: process.env.PR_NUMBER
+  PR_NUMBER: process.env.PR_NUMBER,
+  PREPARATION_WORKFLOW: process.env.PREPARATION_WORKFLOW
 };
 process.env.APP_SLUG = appSlug;
 process.env.PR_NUMBER = '17';
+process.env.PREPARATION_WORKFLOW = 'prepare.yml';
 test.after(() => {
   for (const [key, value] of Object.entries(initialTestEnvironment)) {
     if (value === undefined) delete process.env[key];
@@ -50,7 +52,7 @@ function makePr(overrides = {}) {
   };
 }
 
-function makeContext(eventName = 'pull_request_target', overrides = {}) {
+function makeContext(eventName = 'workflow_run', overrides = {}) {
   const { payload: payloadOverrides, ...contextOverrides } = overrides;
   return {
     eventName,
@@ -331,14 +333,14 @@ test('Dependabot discovery rejects non-bot, fork, draft, closed, and non-default
       const { github } = makeGitHub({ pr: makePr(overrides) });
       assert.deepEqual(await controller.discover({
         github,
-        context: makeContext('pull_request_target')
+        context: makeContext('workflow_run')
       }), []);
     });
   }
   const { github } = makeGitHub();
   assert.deepEqual(await controller.discover({
     github,
-    context: makeContext('pull_request_target')
+    context: makeContext('workflow_run')
   }), [17]);
 });
 
@@ -354,6 +356,10 @@ test('workflow-run discovery rejects failed, stale, and duplicate-attempt runs',
     ['failed conclusion', { conclusion: 'failure' }, 2, true],
     ['unfinished status', { status: 'in_progress' }, 2, true],
     ['old attempt redelivery', { run_attempt: 1 }, 2, true],
+    ['wrong originating event', { event: 'push' }, 2, true],
+    ['different workflow', { path: '.github/workflows/other.yml' }, 2, true],
+    ['different repository', { repository: { full_name: 'someone/sample' } }, 2, true],
+    ['fork workflow head', { head_repository: { full_name: 'someone/sample' } }, 2, true],
     ['stale pull request head', {}, 2, false]
   ];
   for (const [label, runOverrides, eventAttempt, matchingHead] of cases) {
@@ -364,7 +370,9 @@ test('workflow-run discovery rejects failed, stale, and duplicate-attempt runs',
         payload: { workflow_run: { id: 501, run_attempt: eventAttempt } }
       });
       assert.deepEqual(await controller.discover({ github, context }), []);
-      if (runOverrides.conclusion || runOverrides.status || runOverrides.run_attempt) {
+      if (!matchingHead) {
+        assert.equal(calls.some(([name]) => name === 'pulls.get'), true);
+      } else {
         assert.equal(calls.some(([name]) => name === 'pulls.get'), false);
       }
     });
@@ -512,12 +520,14 @@ test('metadata head mismatch defers without preparation lookup, publication, or 
   assert.match(infos[0], /head changed since metadata verification/);
 });
 
-test('eligible GitHub Actions update enables auto merge for the verified head with the token', async t => {
-  const { github, capture } = makeMaintenanceFixture(t);
+test('successful metadata-only workflow run enables GitHub Actions auto merge without a bundle', async t => {
+  const { github, calls, capture } = makeMaintenanceFixture(t);
   const infos = [];
+  const context = makeContext('workflow_run');
+  assert.deepEqual(await controller.discover({ github, context }), [17]);
   await controller.maintain({
     github,
-    context: makeContext('pull_request_target'),
+    context,
     core: { info: message => infos.push(message), warning() {} }
   });
   const invocation = JSON.parse(fs.readFileSync(capture, 'utf8'));
@@ -528,6 +538,9 @@ test('eligible GitHub Actions update enables auto merge for the verified head wi
   assert.equal(invocation.argv.includes('--admin'), false);
   assert.equal(invocation.token, 'offline-fixture-token');
   assert.match(infos.join('\n'), /enabled eligible auto-merge/);
+  assert.equal(calls.filter(([name]) => name === 'actions.getWorkflowRun').length, 1);
+  assert.equal(calls.some(([name, method]) =>
+    name === 'paginate' && method === github.rest.actions.listWorkflowRunArtifacts), false);
 });
 
 test('disallowed GitHub Actions major update does not invoke gh', async t => {
@@ -538,13 +551,13 @@ test('disallowed GitHub Actions major update does not invoke gh', async t => {
   });
   await controller.maintain({
     github,
-    context: makeContext('pull_request_target'),
+    context: makeContext('workflow_run'),
     core: { info() {}, warning() {} }
   });
   assert.equal(fs.existsSync(capture), false);
 });
 
-test('npm pull request event does not publish or merge before preparation', async t => {
+test('npm watchdog does not publish or merge without successful preparation', async t => {
   const { github, calls, capture } = makeMaintenanceFixture(t, {
     PACKAGE_ECOSYSTEM: 'npm'
   });
@@ -557,7 +570,7 @@ test('npm pull request event does not publish or merge before preparation', asyn
   t.after(() => { global.fetch = originalFetch; });
   await controller.maintain({
     github,
-    context: makeContext('pull_request_target'),
+    context: makeContext('schedule'),
     core: { info() {}, warning() {} }
   });
   assert.equal(fetchCount, 0);

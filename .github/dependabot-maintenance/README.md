@@ -34,15 +34,21 @@ building the bundle artifact.
 
 ## Lifecycle and trust boundary
 
-`dependabot-dist.yml` calls `reusable-dependabot-dist.yml` on PR creation,
+`dependabot-dist.yml` calls `reusable-dependabot-dist.yml` using the read-only
+`pull_request` event on PR creation,
 reopening, and head updates, including App-authored updates. Dependabot metadata
 must identify npm (reported as `npm_and_yarn` by fetch-metadata) before it builds.
 It checks out the exact PR head, uses locked npm or version-pinned pnpm installs,
 and uploads the complete generated directory. The job has only read permissions,
 no App key, no OIDC, no Azure credentials, and no shared privileged cache.
+GitHub Actions dependency updates run only the metadata step: no PR checkout,
+package installation, bundle generation, or artifact upload is needed. Their
+successful workflow completion still triggers maintenance.
 
 `dependabot-automerge.yml` calls `reusable-dependabot-maintenance.yml`. Its trusted
-controller comes from the default branch, never from the PR. On a successful
+controller comes from the default branch, never from the PR. It runs on
+`workflow_run` completion, default-branch pushes, the hourly schedule, and manual
+dispatch; no PR event runs with the App credentials. On a successful
 preparation run it checks workflow identity, repository, originating PR,
 attempt, live head, and verified Dependabot commits. It rejects human or
 unrecognized commits rather than overwriting them. For every Dependabot and

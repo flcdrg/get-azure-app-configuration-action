@@ -4,9 +4,6 @@ on:
   workflow_run:
     workflows: [Dependabot dist preparation]
     types: [completed]
-  # Metadata only: this workflow never checks out or executes PR code.
-  pull_request_target:
-    types: [opened, reopened, synchronize]
   push:
     branches: [main]
   schedule:
@@ -20,10 +17,6 @@ permissions:
 
 jobs:
   maintain:
-    if: >-
-      github.event_name != 'pull_request_target' ||
-      (github.event.pull_request.user.login == 'dependabot[bot]' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/reusable-dependabot-maintenance.yml
     with:
       client-id: ${{ vars.DEPENDABOT_MAINTENANCE_APP_CLIENT_ID }}
