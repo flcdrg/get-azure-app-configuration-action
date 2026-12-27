@@ -9,7 +9,7 @@
 # the `language` matrix defined below to confirm you have the correct set of
 # supported CodeQL languages.
 #
-name: "CodeQL"
+name: 'CodeQL'
 
 on:
   push:
@@ -41,10 +41,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set Node.js 24.x
-        uses: actions/setup-node@v7.2.0
-        with:
-          node-version: 24.x
+      - uses: pnpm/setup@v3
 
       # Initializes the CodeQL tools for scanning.
       - name: Initialize CodeQL
