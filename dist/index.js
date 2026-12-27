@@ -9048,9 +9048,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -11182,8 +11204,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -12902,7 +12933,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -13100,18 +13134,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -14566,6 +14618,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14644,12 +14699,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14693,7 +14752,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16297,6 +16356,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16305,16 +16367,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -25137,7 +25210,7 @@ function requireUtil$1 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols();
 	const { states, opcodes } = requireConstants$1();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { isUtf8 } = require$$0;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -25337,11 +25410,26 @@ function requireUtil$1 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25577,7 +25665,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$1();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents();
 	const { makeRequest } = requireRequest();
@@ -25676,7 +25764,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -30593,6 +30684,7 @@ const defaultAllowedHeaderNames = [
     "ms-cv",
     "return-client-request-id",
     "traceparent",
+    "azure-deprecating",
     "Access-Control-Allow-Credentials",
     "Access-Control-Allow-Headers",
     "Access-Control-Allow-Methods",
@@ -30813,6 +30905,10 @@ let RestError$1 = class RestError extends Error {
  * @param e - Something caught by a catch clause.
  */
 function isRestError$1(e) {
+    // This package declares RestError, so there is exactly one constructor that can produce it
+    // here and the cross-package `instanceof` restriction does not apply. The `name` check below
+    // is the fallback for a RestError built by a second copy of this package.
+    // eslint-disable-next-line no-restricted-syntax
     if (e instanceof RestError$1) {
         return true;
     }
@@ -30846,9 +30942,473 @@ const logger$p = createClientLogger$1("ts-http-runtime");
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+/**
+ * Converts a flat `[name, value, ...]` raw header array to `[name, value]` pairs,
+ * or returns an existing pair array unchanged, preserving order and duplicates.
+ *
+ * @param headers - Header names and values in either array format.
+ * @returns The header pairs in their original order.
+ * @see https://nodejs.org/api/http.html#messagerawheaders
+ */
+function getHeaderPairs(headers) {
+    return Array.isArray(headers[0])
+        ? headers
+        : Array.from({ length: Math.ceil(headers.length / 2) }, (_, index) => [
+            headers[index * 2],
+            headers[index * 2 + 1],
+        ]);
+}
+function isIterable(value) {
+    return Symbol.iterator in value && typeof value[Symbol.iterator] === "function";
+}
+function removeContinueToken(value) {
+    if (typeof value === "string") {
+        const tokens = value.split(",");
+        const remaining = tokens.filter((token) => token.trim().toLowerCase() !== "100-continue");
+        if (remaining.length === tokens.length) {
+            return value;
+        }
+        return (remaining
+            .map((token) => token.trim())
+            .filter(Boolean)
+            .join(", ") || undefined);
+    }
+    if (Array.isArray(value)) {
+        const remaining = value.map(removeContinueToken).filter((entry) => entry !== undefined);
+        return remaining.length > 0 ? remaining : undefined;
+    }
+    return value;
+}
+function stripRequestBodyHeaders(request, removeFraming) {
+    const stripHeaderValue = (name, value) => {
+        const lowerName = name.toLowerCase();
+        if (removeFraming &&
+            (lowerName === "content-length" ||
+                lowerName === "transfer-encoding" ||
+                lowerName === "trailer")) {
+            return undefined;
+        }
+        return lowerName === "expect" ? removeContinueToken(value) : value;
+    };
+    const stripHeaderPairs = (pairs) => pairs.flatMap(([name, value]) => {
+        const updated = typeof name === "string" ? stripHeaderValue(name, value) : value;
+        return updated === undefined ? [] : [[name, updated]];
+    });
+    for (const [name, value] of request.headers) {
+        const updated = stripHeaderValue(name, value);
+        if (updated === undefined) {
+            request.headers.delete(name);
+        }
+        else if (typeof updated === "string" && updated !== value) {
+            request.headers.set(name, updated);
+        }
+    }
+    const overrides = request.requestOverrides;
+    if (!overrides || !("headers" in overrides)) {
+        return;
+    }
+    const headers = overrides.headers;
+    if (Array.isArray(headers)) {
+        const updatedPairs = stripHeaderPairs(getHeaderPairs(headers));
+        request.requestOverrides = {
+            ...overrides,
+            headers: Array.isArray(headers[0]) ? updatedPairs : updatedPairs.flat(),
+        };
+    }
+    else if (headers && typeof headers === "object" && isIterable(headers)) {
+        const pairs = Array.from(headers, (entry) => {
+            if (!Array.isArray(entry) || entry.length !== 2) {
+                throw new TypeError("Header entry must be a name/value pair");
+            }
+            return entry;
+        });
+        request.requestOverrides = { ...overrides, headers: stripHeaderPairs(pairs) };
+    }
+    else if (headers && typeof headers === "object") {
+        const updatedHeaders = {};
+        for (const [name, value] of Object.entries(headers)) {
+            const updated = stripHeaderValue(name, value);
+            if (updated !== undefined) {
+                updatedHeaders[name] = updated;
+            }
+        }
+        request.requestOverrides = { ...overrides, headers: updatedHeaders };
+    }
+}
+/**
+ * Removes only the 100-continue expectation from pipeline and replacement headers.
+ * Raw header arrays retain their shape, and caller-supplied override headers are not mutated.
+ * Iterable override collections are materialized as reusable name/value pairs.
+ *
+ * @param request - The request whose body is known to be empty.
+ */
+function removeExpectContinueHeader(request) {
+    stripRequestBodyHeaders(request, false);
+}
+/**
+ * Removes obsolete body framing, trailer declarations, and the 100-continue expectation
+ * after discarding a body.
+ *
+ * @param request - The request whose body has been discarded.
+ */
+function removeRequestBodyHeaders(request) {
+    stripRequestBodyHeaders(request, true);
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+const EXPECT_CONTINUE_TIMEOUT_IN_MS = 1000;
+function getHeaderValues(headers, name) {
+    if (Array.isArray(headers)) {
+        return getHeaderPairs(headers)
+            .filter(([key]) => typeof key === "string" && key.toLowerCase() === name)
+            .flatMap(([, value]) => (Array.isArray(value) ? value : [value]));
+    }
+    if (headers && typeof headers === "object") {
+        if ("get" in headers && typeof headers.get === "function") {
+            const value = headers.get(name);
+            return value === undefined || value === null ? [] : [value];
+        }
+        let value;
+        for (const [key, entry] of Object.entries(headers)) {
+            if (key.toLowerCase() === name) {
+                value = entry;
+            }
+        }
+        return value === undefined ? [] : Array.isArray(value) ? value : [value];
+    }
+    return [];
+}
+function getEffectiveHeaderValues(request, name) {
+    const headers = request.requestOverrides && "headers" in request.requestOverrides
+        ? request.requestOverrides.headers
+        : request.headers;
+    return getHeaderValues(headers, name.toLowerCase());
+}
+function hasExpectContinue(request) {
+    return getEffectiveHeaderValues(request, "expect").some((value) => typeof value === "string" &&
+        value.split(",").some((token) => token.trim().toLowerCase() === "100-continue"));
+}
+function addHeader(headers, name, value) {
+    if (!Array.isArray(headers)) {
+        return { ...headers, [name]: value };
+    }
+    return Array.isArray(headers[0]) ? [...headers, [name, value]] : [...headers, name, value];
+}
+function hasHeader(headers, name) {
+    if (Array.isArray(headers)) {
+        return getHeaderPairs(headers).some(([key]) => typeof key === "string" && key.toLowerCase() === name);
+    }
+    return Object.keys(headers ?? {}).some((key) => key.toLowerCase() === name);
+}
+function addExpectContinueFraming(options, bodyLength) {
+    if (hasHeader(options.headers, "content-length") ||
+        hasHeader(options.headers, "transfer-encoding")) {
+        return;
+    }
+    options.headers = addHeader(options.headers, bodyLength === null ? "Transfer-Encoding" : "Content-Length", bodyLength === null ? "chunked" : String(bodyLength));
+}
+function createExpectContinueRequest(options) {
+    let fallback;
+    let waiting = true;
+    let bodyStarted = false;
+    let errorReported = false;
+    let request;
+    let bodyError;
+    const bodyStream = options.bodyStream;
+    // Error observation must not consume a caller-owned source before upload permission.
+    bodyStream?.once("error", onBodyError);
+    if (bodyStream && "errored" in bodyStream && bodyStream.errored instanceof Error) {
+        // destroy(error) may still have its error event queued on the next tick.
+        process.nextTick(onBodyError, bodyStream.errored);
+        return;
+    }
+    try {
+        request = options.createRequest(onResponse);
+    }
+    catch (error) {
+        onError(error);
+        return;
+    }
+    function stopWaiting(keepBodyObserved = false) {
+        waiting = false;
+        if (fallback !== undefined) {
+            clearTimeout(fallback);
+            fallback = undefined;
+        }
+        request?.removeListener("continue", sendBody);
+        request?.removeListener("socket", onSocket);
+        if (!keepBodyObserved) {
+            bodyStream?.removeListener("error", onBodyError);
+        }
+    }
+    function onError(error) {
+        const requestError = error instanceof Error ? error : new Error(String(error));
+        // destroy() may emit no error on a closed request, or emit this error again on a live one.
+        if (!errorReported) {
+            errorReported = true;
+            stopWaiting();
+            options.onError(requestError);
+        }
+        return requestError;
+    }
+    function onBodyError(error) {
+        if (errorReported || (!waiting && !bodyStarted)) {
+            return;
+        }
+        errorReported = true;
+        bodyError = error instanceof Error ? error : new Error(String(error));
+        stopWaiting();
+        options.onBodyError(error);
+        request?.destroy(bodyError);
+    }
+    function sendBody() {
+        if (!waiting) {
+            return;
+        }
+        bodyStarted = true;
+        stopWaiting(true);
+        try {
+            options.sendBody(request);
+        }
+        catch (error) {
+            onBodyError(error);
+        }
+        finally {
+            // The upload path now observes the source, including synchronous failures while piping.
+            bodyStream?.removeListener("error", onBodyError);
+        }
+    }
+    function onAbort() {
+        stopWaiting();
+        options.onAbort(request);
+    }
+    function onSocket() {
+        if (!waiting) {
+            return;
+        }
+        try {
+            request.flushHeaders();
+            if (!waiting) {
+                return;
+            }
+            // This ordered write excludes connection setup and preceding header writes from the timeout.
+            request.write("", (error) => {
+                if (error) {
+                    request.destroy(onError(error));
+                }
+                else if (waiting) {
+                    fallback = setTimeout(sendBody, EXPECT_CONTINUE_TIMEOUT_IN_MS);
+                }
+            });
+        }
+        catch (error) {
+            request.destroy(onError(error));
+        }
+    }
+    function onResponse(response) {
+        stopWaiting();
+        if (!bodyStarted) {
+            request.shouldKeepAlive = false;
+            const destroyRequest = () => {
+                response.removeListener("end", destroyRequest);
+                response.removeListener("close", destroyRequest);
+                request.destroy();
+            };
+            response.once("end", destroyRequest);
+            response.once("close", destroyRequest);
+            if (response.readableEnded || response.destroyed) {
+                destroyRequest();
+            }
+        }
+        options.onResponse(response);
+    }
+    request.once("error", onError);
+    if (bodyError) {
+        request.destroy(bodyError);
+        return;
+    }
+    if (options.abortSignal.aborted) {
+        onAbort();
+        return;
+    }
+    options.abortSignal.addEventListener("abort", onAbort, { once: true });
+    // Request close can precede consumption of buffered response data.
+    // Keep private abort forwarding until sendRequest's outer lifecycle disconnects the caller.
+    request.once("close", () => stopWaiting());
+    if (request.destroyed || request.closed) {
+        stopWaiting();
+    }
+    if (!waiting) {
+        return;
+    }
+    request.once("continue", sendBody);
+    if (request.socket) {
+        onSocket();
+    }
+    else {
+        request.once("socket", onSocket);
+    }
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+const responseBodySources = new WeakMap();
+const responseBodyDisposers = new WeakMap();
+const requestCompletions = new WeakMap();
+const responseBodyCompletions = new WeakMap();
+function setRequestCompletion(response, completion) {
+    requestCompletions.set(response, completion);
+    completion
+        .then(() => requestCompletions.get(response) === completion && requestCompletions.delete(response))
+        .catch((error) => {
+        logger$p.warning("Error tracking request completion", error);
+    });
+}
+/**
+ * Returns a promise that resolves when the response's outgoing request has completed.
+ *
+ * @param response - The response whose request completion should be observed.
+ * @returns The request completion promise, if the transport provides one.
+ */
+function getRequestCompletion(response) {
+    return requestCompletions.get(response);
+}
+/**
+ * Returns a promise that resolves when the response body has completed, errored, or been canceled.
+ *
+ * @param response - The response whose body completion should be observed.
+ * @returns The response body completion promise, if the transport provides one.
+ */
+function getResponseBodyCompletion(response) {
+    return responseBodyCompletions.get(response);
+}
+function isNodeResponseBody(value) {
+    return (typeof value === "object" &&
+        value !== null &&
+        "resume" in value &&
+        typeof value.resume === "function");
+}
+function isNodeEventEmitterBody(value) {
+    return ("on" in value &&
+        typeof value.on === "function" &&
+        "once" in value &&
+        typeof value.once === "function" &&
+        "removeListener" in value &&
+        typeof value.removeListener === "function");
+}
+function isBrowserResponseBody(value) {
+    return (typeof value === "object" &&
+        value !== null &&
+        "cancel" in value &&
+        typeof value.cancel === "function");
+}
+function setResponseBodySource(body, source) {
+    if (isNodeResponseBody(body) && isNodeResponseBody(source)) {
+        responseBodySources.set(body, source);
+    }
+}
+function setResponseBodyDisposer(response, dispose) {
+    responseBodyDisposers.set(response, dispose);
+    return () => {
+        if (responseBodyDisposers.get(response) === dispose) {
+            responseBodyDisposers.delete(response);
+        }
+    };
+}
+/**
+ * Destroys a Node stream, or drains it if destruction is unavailable,
+ * and recursively disposes its tracked upstream sources.
+ */
+function disposeNodeResponseBody(readableStream, disposed = new Set()) {
+    // Avoid disposing a stream twice if the source chain contains a cycle.
+    if (disposed.has(readableStream)) {
+        return;
+    }
+    disposed.add(readableStream);
+    const source = responseBodySources.get(readableStream);
+    responseBodySources.delete(readableStream);
+    if (readableStream.closed !== true) {
+        if (readableStream.destroy) {
+            if (isNodeEventEmitterBody(readableStream)) {
+                const onError = (error) => {
+                    logger$p.warning("Error disposing Node stream", error);
+                };
+                const onClose = () => {
+                    readableStream.removeListener("error", onError);
+                };
+                readableStream.on("error", onError);
+                readableStream.once("close", onClose);
+                try {
+                    readableStream.destroy();
+                }
+                catch (error) {
+                    readableStream.removeListener("error", onError);
+                    readableStream.removeListener("close", onClose);
+                    throw error;
+                }
+            }
+            else {
+                readableStream.destroy();
+            }
+        }
+        else {
+            readableStream.resume();
+        }
+    }
+    if (source) {
+        disposeNodeResponseBody(source, disposed);
+    }
+}
+/**
+ * Disposes a raw Node stream and its tracked upstream sources without throwing.
+ *
+ * @param stream - The stream to destroy, or drain if destruction is unavailable.
+ */
+function disposeNodeStream(stream) {
+    try {
+        disposeNodeResponseBody(stream);
+    }
+    catch (error) {
+        logger$p.warning("Error disposing Node stream", error);
+    }
+}
+/**
+ * Releases the body of a response that will not be read, so the underlying connection can be
+ * reused or closed. Handles Node readable streams and browser web streams, and never throws:
+ * disposal failures are logged as warnings.
+ *
+ * @param response - The response whose `readableStreamBody` or `browserStreamBody` should be disposed.
+ */
+async function disposeResponseBody(response) {
+    try {
+        const dispose = responseBodyDisposers.get(response);
+        responseBodyDisposers.delete(response);
+        try {
+            const readableStream = response.readableStreamBody;
+            if (isNodeResponseBody(readableStream)) {
+                disposeNodeStream(readableStream);
+                return;
+            }
+            const browserStream = response.browserStreamBody;
+            if (isBrowserResponseBody(browserStream)) {
+                await browserStream.cancel();
+            }
+        }
+        finally {
+            dispose?.();
+        }
+    }
+    catch (error) {
+        logger$p.warning("Error disposing response body", error);
+    }
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 const DEFAULT_TLS_SETTINGS = {};
 function isReadableStream$1(body) {
-    return body && typeof body.pipe === "function";
+    return (typeof body === "object" && body !== null && "pipe" in body && typeof body.pipe === "function");
 }
 function isStreamComplete(stream) {
     if (stream.readable === false) {
@@ -30867,7 +31427,15 @@ function isStreamComplete(stream) {
     });
 }
 function isArrayBuffer(body) {
-    return body && typeof body.byteLength === "number";
+    return require$$0$4.types.isArrayBuffer(body) || ArrayBuffer.isView(body);
+}
+function arrayBufferToBuffer(body) {
+    if (Buffer.isBuffer(body)) {
+        return body;
+    }
+    return ArrayBuffer.isView(body)
+        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+        : Buffer.from(body);
 }
 class ReportTransform extends require$$0$2.Transform {
     loadedBytes = 0;
@@ -30889,6 +31457,108 @@ class ReportTransform extends require$$0$2.Transform {
         this.progressCallback = progressCallback;
     }
 }
+function createRequestLifecycle(request, options, isInsecure, resolve, reject) {
+    let clientRequest;
+    let response;
+    let requestDone = false;
+    let resolveRequestComplete;
+    const requestComplete = new Promise((_resolve) => {
+        resolveRequestComplete = _resolve;
+    });
+    const onComplete = () => {
+        requestDone = true;
+        clientRequest.removeListener("finish", onComplete);
+        clientRequest.removeListener("close", onComplete);
+        resolveRequestComplete();
+    };
+    const onResponse = (incomingResponse) => {
+        response = incomingResponse;
+        resolve({
+            response: incomingResponse,
+            requestComplete,
+            isRequestComplete: () => requestDone,
+            disposeRequest: () => {
+                if (!requestDone) {
+                    clientRequest.destroy();
+                }
+            },
+        });
+    };
+    return {
+        createRequest: (onResponseCallback = onResponse) => {
+            clientRequest = isInsecure
+                ? http$1.request(options, onResponseCallback)
+                : https$1.request(options, onResponseCallback);
+            clientRequest.once("finish", onComplete);
+            clientRequest.once("close", onComplete);
+            return clientRequest;
+        },
+        onResponse,
+        rejectRequest: (error) => {
+            reject(toRequestSendError(error, request));
+        },
+        abortRequest: (req) => {
+            const abortError = new AbortError$1("The operation was aborted. Rejecting from abort signal callback while making request.");
+            response?.destroy(abortError);
+            req.destroy(abortError);
+            reject(abortError);
+        },
+    };
+}
+function toRequestSendError(error, request) {
+    if (isRestError$1(error)) {
+        return error;
+    }
+    const prematureClose = error.code === "ERR_STREAM_PREMATURE_CLOSE";
+    return new RestError$1(prematureClose ? "Request body stream closed before ending" : error.message, {
+        code: prematureClose
+            ? RestError$1.REQUEST_SEND_ERROR
+            : (error.code ?? RestError$1.REQUEST_SEND_ERROR),
+        request,
+    });
+}
+function sendRequestBody(clientRequest, body, request, onError) {
+    if (body && isReadableStream$1(body)) {
+        pipeUploadStream(body, clientRequest, request, onError);
+    }
+    else if (body) {
+        if (typeof body === "string" || Buffer.isBuffer(body)) {
+            clientRequest.end(body);
+        }
+        else {
+            logger$p.error("Unrecognized body type", body);
+            throw new RestError$1("Unrecognized body type", { request });
+        }
+    }
+    else {
+        clientRequest.end();
+    }
+}
+function prepareRequestBody(request, useExpectContinue) {
+    const requestBody = request.body;
+    const resolvedBody = typeof requestBody === "function" ? requestBody() : requestBody;
+    const body = resolvedBody && isArrayBuffer(resolvedBody) ? arrayBufferToBuffer(resolvedBody) : resolvedBody;
+    if (!useExpectContinue && body && !request.headers.has("Content-Length")) {
+        const bodyLength = getBodyLength(body);
+        if (bodyLength !== null) {
+            request.headers.set("Content-Length", bodyLength);
+        }
+    }
+    if (!body || !request.onUploadProgress) {
+        return body;
+    }
+    const uploadReportStream = new ReportTransform(request.onUploadProgress);
+    uploadReportStream.on("error", (e) => {
+        logger$p.error("Error in upload progress", e);
+    });
+    if (isReadableStream$1(body)) {
+        pipeUploadStream(body, uploadReportStream, request);
+    }
+    else {
+        uploadReportStream.end(body);
+    }
+    return uploadReportStream;
+}
 /**
  * A HttpClient implementation that uses Node's "https" module to send HTTPS requests.
  * @internal
@@ -30901,10 +31571,12 @@ class NodeHttpClient {
      * @param request - The request to be made.
      */
     async sendRequest(request) {
+        const requestBody = request.body;
         const abortController = new AbortController();
         let abortListener;
-        if (request.abortSignal) {
-            if (request.abortSignal.aborted) {
+        const requestAbortSignal = request.abortSignal;
+        if (requestAbortSignal) {
+            if (requestAbortSignal.aborted) {
                 throw new AbortError$1("The operation was aborted. Request has already been canceled.");
             }
             abortListener = (event) => {
@@ -30912,7 +31584,7 @@ class NodeHttpClient {
                     abortController.abort();
                 }
             };
-            request.abortSignal.addEventListener("abort", abortListener);
+            requestAbortSignal.addEventListener("abort", abortListener);
         }
         let timeoutId;
         if (request.timeout > 0) {
@@ -30924,30 +31596,31 @@ class NodeHttpClient {
         }
         const acceptEncoding = request.headers.get("Accept-Encoding");
         const shouldDecompress = acceptEncoding?.includes("gzip") || acceptEncoding?.includes("deflate");
-        let body = typeof request.body === "function" ? request.body() : request.body;
-        if (body && !request.headers.has("Content-Length")) {
-            const bodyLength = getBodyLength(body);
-            if (bodyLength !== null) {
-                request.headers.set("Content-Length", bodyLength);
-            }
-        }
+        // Keep input separate from the prepared upload. Even a direct stream must leave body
+        // undefined until preparation starts, so early rejection does not transfer its ownership.
+        let body;
         let responseStream;
+        let requestComplete = Promise.resolve();
         try {
-            if (body && request.onUploadProgress) {
-                const onUploadProgress = request.onUploadProgress;
-                const uploadReportStream = new ReportTransform(onUploadProgress);
-                uploadReportStream.on("error", (e) => {
-                    logger$p.error("Error in upload progress", e);
-                });
-                if (isReadableStream$1(body)) {
-                    body.pipe(uploadReportStream);
-                }
-                else {
-                    uploadReportStream.end(body);
-                }
-                body = uploadReportStream;
+            let useExpectContinue = hasExpectContinue(request);
+            const knownBodyLength = useExpectContinue && typeof requestBody !== "function"
+                ? getBodyLength(requestBody ?? null)
+                : null;
+            if (knownBodyLength === 0) {
+                removeExpectContinueHeader(request);
+                useExpectContinue = false;
             }
-            const res = await this.makeRequest(request, abortController, body);
+            if (!useExpectContinue) {
+                body = prepareRequestBody(request, false);
+            }
+            const result = useExpectContinue
+                ? await this.makeRequestWithExpectContinue(request, abortController, () => {
+                    body = prepareRequestBody(request, true);
+                    return body;
+                }, knownBodyLength)
+                : await this.makeRequest(request, abortController, body);
+            requestComplete = result.requestComplete;
+            const res = result.response;
             const headers = getResponseHeaders(res);
             const status = res.statusCode ?? 0;
             const response = {
@@ -30955,23 +31628,34 @@ class NodeHttpClient {
                 headers,
                 request,
             };
+            if (!result.isRequestComplete()) {
+                setRequestCompletion(response, result.requestComplete);
+                const clearDisposer = setResponseBodyDisposer(response, result.disposeRequest);
+                result.requestComplete.then(clearDisposer).catch((error) => {
+                    logger$p.warning("Error disposing request", error);
+                });
+            }
             // Responses to HEAD must not have a body.
             // If they do return a body, that body must be ignored.
-            if (request.method === "HEAD") {
+            const method = typeof request.requestOverrides?.method === "string"
+                ? request.requestOverrides.method.toUpperCase()
+                : request.method;
+            if (method === "HEAD") {
                 // call resume() and not destroy() to avoid closing the socket
                 // and losing keep alive
                 res.resume();
                 return response;
             }
-            responseStream = shouldDecompress ? getDecodedResponseStream(res, headers) : res;
+            responseStream = shouldDecompress
+                ? getDecodedResponseStream(res, headers, abortController.signal)
+                : res;
             const onDownloadProgress = request.onDownloadProgress;
             if (onDownloadProgress) {
                 const downloadReportStream = new ReportTransform(onDownloadProgress);
                 downloadReportStream.on("error", (e) => {
                     logger$p.error("Error in download progress", e);
                 });
-                responseStream.pipe(downloadReportStream);
-                responseStream = downloadReportStream;
+                responseStream = pipeResponseStream(responseStream, downloadReportStream, abortController.signal);
             }
             if (
             // Value of POSITIVE_INFINITY in streamResponseStatusCodes is considered as any status code
@@ -30984,13 +31668,26 @@ class NodeHttpClient {
             }
             return response;
         }
+        catch (error) {
+            // Dispose only the prepared upload. If preparation never ran, body is undefined
+            // and the caller's untouched input stream is left alone.
+            if (isReadableStream$1(body)) {
+                disposeNodeStream(body);
+            }
+            if (responseStream) {
+                disposeNodeStream(responseStream);
+            }
+            throw error;
+        }
         finally {
             if (timeoutId !== undefined) {
                 clearTimeout(timeoutId);
             }
-            // clean up event listener
-            if (request.abortSignal && abortListener) {
+            // Keep abort forwarding until the outgoing request and response have both completed.
+            if (requestAbortSignal && abortListener) {
                 let uploadStreamDone = Promise.resolve();
+                // Wait only for a prepared upload. If preparation never ran, body is undefined,
+                // so the caller's untouched input stream cannot block abort-listener cleanup.
                 if (isReadableStream$1(body)) {
                     uploadStreamDone = isStreamComplete(body);
                 }
@@ -30998,11 +31695,11 @@ class NodeHttpClient {
                 if (isReadableStream$1(responseStream)) {
                     downloadStreamDone = isStreamComplete(responseStream);
                 }
-                Promise.all([uploadStreamDone, downloadStreamDone])
+                Promise.all([requestComplete, uploadStreamDone, downloadStreamDone])
                     .then(() => {
                     // eslint-disable-next-line promise/always-return
                     if (abortListener) {
-                        request.abortSignal?.removeEventListener("abort", abortListener);
+                        requestAbortSignal.removeEventListener("abort", abortListener);
                     }
                 })
                     .catch((e) => {
@@ -31012,53 +31709,54 @@ class NodeHttpClient {
         }
     }
     makeRequest(request, abortController, body) {
+        const { options, isInsecure } = this.getRequestOptions(request);
+        return new Promise((resolve, reject) => {
+            const { createRequest, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve, reject);
+            const req = createRequest();
+            req.once("error", rejectRequest);
+            abortController.signal.addEventListener("abort", () => abortRequest(req));
+            sendRequestBody(req, body, request, rejectRequest);
+        });
+    }
+    makeRequestWithExpectContinue(request, abortController, prepareBody, knownBodyLength) {
+        const { options, isInsecure } = this.getRequestOptions(request);
+        addExpectContinueFraming(options, knownBodyLength);
+        return new Promise((resolve, reject) => {
+            const { createRequest, onResponse, rejectRequest, abortRequest } = createRequestLifecycle(request, options, isInsecure, resolve, reject);
+            createExpectContinueRequest({
+                abortSignal: abortController.signal,
+                bodyStream: isReadableStream$1(request.body) ? request.body : undefined,
+                createRequest,
+                onAbort: abortRequest,
+                onError: rejectRequest,
+                onBodyError: reject,
+                onResponse,
+                sendBody: (clientRequest) => {
+                    const body = prepareBody();
+                    sendRequestBody(clientRequest, body, request, rejectRequest);
+                },
+            });
+        });
+    }
+    getRequestOptions(request) {
         const url = new URL(request.url);
         const isInsecure = url.protocol !== "https:";
         if (isInsecure && !request.allowInsecureConnection) {
             throw new Error(`Cannot connect to ${request.url} while allowInsecureConnection is false.`);
         }
         const agent = request.agent ?? this.getOrCreateAgent(request, isInsecure);
-        const options = {
-            agent,
-            hostname: url.hostname,
-            path: `${url.pathname}${url.search}`,
-            port: url.port,
-            method: request.method,
-            headers: request.headers.toJSON({ preserveCase: true }),
-            ...request.requestOverrides,
+        return {
+            isInsecure,
+            options: {
+                agent,
+                hostname: url.hostname,
+                path: `${url.pathname}${url.search}`,
+                port: url.port,
+                method: request.method,
+                headers: request.headers.toJSON({ preserveCase: true }),
+                ...request.requestOverrides,
+            },
         };
-        return new Promise((resolve, reject) => {
-            const req = isInsecure ? http$1.request(options, resolve) : https$1.request(options, resolve);
-            req.once("error", (err) => {
-                reject(new RestError$1(err.message, { code: err.code ?? RestError$1.REQUEST_SEND_ERROR, request }));
-            });
-            abortController.signal.addEventListener("abort", () => {
-                const abortError = new AbortError$1("The operation was aborted. Rejecting from abort signal callback while making request.");
-                req.destroy(abortError);
-                reject(abortError);
-            });
-            if (body && isReadableStream$1(body)) {
-                body.pipe(req);
-            }
-            else if (body) {
-                if (typeof body === "string" || Buffer.isBuffer(body)) {
-                    req.end(body);
-                }
-                else if (isArrayBuffer(body)) {
-                    req.end(ArrayBuffer.isView(body)
-                        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
-                        : Buffer.from(body));
-                }
-                else {
-                    logger$p.error("Unrecognized body type", body);
-                    reject(new RestError$1("Unrecognized body type"));
-                }
-            }
-            else {
-                // streams don't like "undefined" being passed as data
-                req.end();
-            }
-        });
     }
     getOrCreateAgent(request, isInsecure) {
         const disableKeepAlive = request.disableKeepAlive;
@@ -31115,44 +31813,85 @@ function getResponseHeaders(res) {
     }
     return headers;
 }
-function getDecodedResponseStream(stream, headers) {
+function getDecodedResponseStream(stream, headers, abortSignal) {
     const contentEncoding = headers.get("Content-Encoding");
     if (contentEncoding === "gzip") {
-        const unzip = zlib.createGunzip();
-        stream.pipe(unzip);
-        return unzip;
+        return pipeResponseStream(stream, zlib.createGunzip(), abortSignal);
     }
     else if (contentEncoding === "deflate") {
-        const inflate = zlib.createInflate();
-        stream.pipe(inflate);
-        return inflate;
+        return pipeResponseStream(stream, zlib.createInflate(), abortSignal);
     }
     return stream;
+}
+function pipeUploadStream(source, destination, request, onError) {
+    let tearingDown = false;
+    const cleanupFinished = require$$0$2.finished(source, { writable: false }, onSourceComplete);
+    function onSourceComplete(error) {
+        cleanupFinished();
+        destination.removeListener("close", onDestinationClose);
+        if (error && !tearingDown) {
+            const requestError = toRequestSendError(error, request);
+            destination.destroy(requestError);
+            onError?.(requestError);
+        }
+    }
+    function onDestinationClose() {
+        // Keep observing the source, but do not forward failures caused by intentional teardown.
+        tearingDown = true;
+        source.unpipe(destination);
+        disposeNodeStream(source);
+    }
+    destination.once("close", onDestinationClose);
+    source.pipe(destination);
+}
+function pipeResponseStream(source, destination, abortSignal) {
+    setResponseBodySource(destination, source);
+    let cleanupSource = () => { };
+    let cleanupDestination = () => { };
+    cleanupSource = require$$0$2.finished(source, { writable: false }, (error) => {
+        cleanupSource();
+        if (error) {
+            destination.destroy(abortSignal.aborted ? new AbortError$1() : error);
+        }
+    });
+    cleanupDestination = require$$0$2.finished(destination, { writable: false }, () => {
+        cleanupDestination();
+        // Keep the source observer until its own completion, including any queued error.
+        source.unpipe(destination);
+        if (source.readable) {
+            disposeNodeStream(source);
+        }
+    });
+    return source.pipe(destination);
 }
 function streamToText(stream) {
     return new Promise((resolve, reject) => {
         const buffer = [];
-        stream.on("data", (chunk) => {
+        const cleanupFinished = require$$0$2.finished(stream, { writable: false }, onComplete);
+        function onData(chunk) {
             if (Buffer.isBuffer(chunk)) {
                 buffer.push(chunk);
             }
             else {
                 buffer.push(Buffer.from(chunk));
             }
-        });
-        stream.on("end", () => {
-            resolve(Buffer.concat(buffer).toString("utf8"));
-        });
-        stream.on("error", (e) => {
-            if (e && e?.name === "AbortError") {
-                reject(e);
+        }
+        function onComplete(error) {
+            cleanupFinished();
+            stream.removeListener("data", onData);
+            if (error?.name === "AbortError") {
+                reject(error);
             }
-            else {
-                reject(new RestError$1(`Error reading response as text: ${e.message}`, {
+            else if (error) {
+                reject(new RestError$1(`Error reading response as text: ${error.message}`, {
                     code: RestError$1.PARSE_ERROR,
                 }));
             }
-        });
+            else {
+                resolve(Buffer.concat(buffer).toString("utf8"));
+            }
+        }
+        stream.on("data", onData);
     });
 }
 /** @internal */
@@ -31170,7 +31909,7 @@ function getBodyLength(body) {
         return body.byteLength;
     }
     else if (typeof body === "string") {
-        return Buffer.from(body).length;
+        return Buffer.byteLength(body);
     }
     else {
         return null;
@@ -31252,7 +31991,7 @@ async function setPlatformSpecificData$1(map) {
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-const SDK_VERSION$3 = "0.3.9";
+const SDK_VERSION$3 = "0.3.11";
 const DEFAULT_RETRY_POLICY_COUNT$1 = 3;
 
 // Copyright (c) Microsoft Corporation.
@@ -31613,11 +32352,17 @@ function retryPolicy$1(strategies, options = { maxRetries: DEFAULT_RETRY_POLICY_
                     }
                     if (retryAfterInMs || retryAfterInMs === 0) {
                         strategyLogger.info(`Retry ${retryCount}: Retry strategy ${strategy.name} retries after ${retryAfterInMs}`);
+                        if (response) {
+                            await disposeResponseBody(response);
+                        }
                         await delay$2(retryAfterInMs, undefined, { abortSignal: request.abortSignal });
                         continue retryRequest;
                     }
                     if (redirectTo) {
                         strategyLogger.info(`Retry ${retryCount}: Retry strategy ${strategy.name} redirects to ${redirectTo}`);
+                        if (response) {
+                            await disposeResponseBody(response);
+                        }
                         request.url = redirectTo;
                         continue retryRequest;
                     }
@@ -33858,10 +34603,14 @@ async function handleRedirect(next, response, maxRetries, allowCrossOriginRedire
         // redirected GET request if the redirect url is present in the location header
         if (status === 303) {
             request.method = "GET";
-            request.headers.delete("Content-Length");
+            if (request.requestOverrides && "method" in request.requestOverrides) {
+                request.requestOverrides = { ...request.requestOverrides, method: "GET" };
+            }
+            removeRequestBodyHeaders(request);
             delete request.body;
         }
         request.headers.delete("Authorization");
+        await disposeResponseBody(response);
         const res = await next(request);
         return handleRedirect(next, res, maxRetries, allowCrossOriginRedirects, currentRetries + 1);
     }
@@ -34530,21 +35279,6 @@ async function sendRequest(method, url, pipeline, options = {}, customHttpClient
     }
 }
 /**
- * Function to determine the request content type
- * @param options - request options InternalRequestParameters
- * @returns returns the content-type
- */
-function getRequestContentType(options = {}) {
-    if (options.contentType) {
-        return options.contentType;
-    }
-    const headerContentType = options.headers?.["content-type"];
-    if (typeof headerContentType === "string") {
-        return headerContentType;
-    }
-    return getContentType(options.body);
-}
-/**
  * Function to determine the content-type of a body
  * this is used if an explicit content-type is not provided
  * @param body - body in the request
@@ -34554,7 +35288,7 @@ function getContentType(body) {
     if (body === undefined) {
         return undefined;
     }
-    if (ArrayBuffer.isView(body)) {
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
         return "application/octet-stream";
     }
     if (isBlob(body) && body.type) {
@@ -34574,18 +35308,24 @@ function getContentType(body) {
     return "application/json";
 }
 function buildPipelineRequest(method, url, options = {}) {
-    const requestContentType = getRequestContentType(options);
+    const headers = createHttpHeaders$1(options.headers);
+    let requestContentType = options.contentType;
+    if (!requestContentType) {
+        requestContentType = headers.get("content-type");
+    }
+    if (requestContentType === undefined) {
+        requestContentType = getContentType(options.body);
+    }
     const { body, multipartBody } = getRequestBody(options.body, requestContentType);
     const accept = options.accept ??
-        options.headers?.accept ??
+        headers.get("accept") ??
         (options.noDefaultAcceptHeader ? undefined : "application/json");
-    const headers = createHttpHeaders$1({
-        ...(options.headers ? options.headers : {}),
-        ...(accept !== undefined && { accept }),
-        ...(requestContentType && {
-            "content-type": requestContentType,
-        }),
-    });
+    if (accept !== undefined) {
+        headers.set("accept", accept);
+    }
+    if (requestContentType) {
+        headers.set("content-type", requestContentType);
+    }
     const { allowInsecureConnection, abortSignal, onUploadProgress, onDownloadProgress, timeout, responseAsStream, noDefaultAcceptHeader: _noDefaultAcceptHeader, url: _url, method: _method, body: _body, multipartBody: _multiBody, headers: _headers, ...rest } = options;
     const request = createPipelineRequest$1({
         url,
@@ -34623,10 +35363,8 @@ function getRequestBody(body, contentType = "") {
     if (typeof body === "function") {
         return { body: body };
     }
-    if (ArrayBuffer.isView(body)) {
-        return {
-            body: body instanceof Uint8Array ? body : JSON.stringify(body),
-        };
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+        return { body };
     }
     const firstType = contentType.split(";")[0];
     switch (firstType) {
@@ -35145,7 +35883,7 @@ async function setPlatformSpecificData(map) {
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-const SDK_VERSION$2 = "1.25.0";
+const SDK_VERSION$2 = "1.25.1";
 const DEFAULT_RETRY_POLICY_COUNT = 3;
 
 // Copyright (c) Microsoft Corporation.
@@ -35319,20 +36057,30 @@ async function computeSha256Hash$1(content, encoding) {
 }
 
 // Copyright (c) Microsoft Corporation.
-// Licensed under the MIT license.
+// Licensed under the MIT License.
 /**
  * This error is thrown when an asynchronous operation has been aborted.
  * Check for this error by testing the `name` that the name property of the
  * error matches `"AbortError"`.
  *
  * @example
- * ```ts
+ * ```ts snippet:AbortErrorSample
+ * import { AbortError } from "@azure/abort-controller";
+ *
+ * async function doAsyncWork(options: { abortSignal: AbortSignal }): Promise<void> {
+ *   if (options.abortSignal.aborted) {
+ *     throw new AbortError();
+ *   }
+ *
+ *   // do async work
+ * }
+ *
  * const controller = new AbortController();
  * controller.abort();
  * try {
- *   doAsyncWork(controller.signal)
+ *   doAsyncWork({ abortSignal: controller.signal });
  * } catch (e) {
- *   if (e.name === 'AbortError') {
+ *   if (e instanceof Error && e.name === "AbortError") {
  *     // handle abort error here.
  *   }
  * }
@@ -35618,6 +36366,7 @@ function createTracingContext(options = {}) {
 }
 /** @internal */
 class TracingContextImpl {
+    _contextMap;
     constructor(initialContext) {
         this._contextMap =
             initialContext instanceof TracingContextImpl
@@ -35639,30 +36388,30 @@ class TracingContextImpl {
     }
 }
 
-var state$3 = {};
+var stateCjs$1 = {};
 
-var hasRequiredState$1;
+var hasRequiredStateCjs$1;
 
-function requireState$1 () {
-	if (hasRequiredState$1) return state$3;
-	hasRequiredState$1 = 1;
+function requireStateCjs$1 () {
+	if (hasRequiredStateCjs$1) return stateCjs$1;
+	hasRequiredStateCjs$1 = 1;
 	// Copyright (c) Microsoft Corporation.
 	// Licensed under the MIT License.
-	Object.defineProperty(state$3, "__esModule", { value: true });
-	state$3.state = void 0;
+	Object.defineProperty(stateCjs$1, "__esModule", { value: true });
+	stateCjs$1.state = void 0;
 	/**
 	 * @internal
 	 *
 	 * Holds the singleton instrumenter, to be shared across CJS and ESM imports.
 	 */
-	state$3.state = {
+	stateCjs$1.state = {
 	    instrumenterImplementation: undefined,
 	};
 	
-	return state$3;
+	return stateCjs$1;
 }
 
-var stateExports$1 = requireState$1();
+var stateCjsExports$1 = requireStateCjs$1();
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
@@ -35671,7 +36420,7 @@ var stateExports$1 = requireState$1();
 /**
  * Defines the shared state between CJS and ESM by re-exporting the CJS state.
  */
-const state$2 = stateExports$1.state;
+const state$1 = stateCjsExports$1.state;
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
@@ -35720,10 +36469,10 @@ function createDefaultInstrumenter() {
  * @returns The currently set instrumenter
  */
 function getInstrumenter() {
-    if (!state$2.instrumenterImplementation) {
-        state$2.instrumenterImplementation = createDefaultInstrumenter();
+    if (!state$1.instrumenterImplementation) {
+        state$1.instrumenterImplementation = createDefaultInstrumenter();
     }
-    return state$2.instrumenterImplementation;
+    return state$1.instrumenterImplementation;
 }
 
 // Copyright (c) Microsoft Corporation.
@@ -35737,8 +36486,12 @@ function getInstrumenter() {
 function createTracingClient(options) {
     const { namespace, packageName, packageVersion } = options;
     function startSpan(name, operationOptions, spanOptions) {
-        var _a;
-        const startSpanResult = getInstrumenter().startSpan(name, Object.assign(Object.assign({}, spanOptions), { packageName: packageName, packageVersion: packageVersion, tracingContext: (_a = operationOptions === null || operationOptions === void 0 ? void 0 : operationOptions.tracingOptions) === null || _a === void 0 ? void 0 : _a.tracingContext }));
+        const startSpanResult = getInstrumenter().startSpan(name, {
+            ...spanOptions,
+            packageName,
+            packageVersion,
+            tracingContext: operationOptions?.tracingOptions?.tracingContext,
+        });
         let tracingContext = startSpanResult.tracingContext;
         const span = startSpanResult.span;
         if (!tracingContext.getValue(knownContextKeys.namespace)) {
@@ -35746,7 +36499,7 @@ function createTracingClient(options) {
         }
         span.setAttribute("az.namespace", tracingContext.getValue(knownContextKeys.namespace));
         const updatedOptions = Object.assign({}, operationOptions, {
-            tracingOptions: Object.assign(Object.assign({}, operationOptions === null || operationOptions === void 0 ? void 0 : operationOptions.tracingOptions), { tracingContext }),
+            tracingOptions: { ...operationOptions?.tracingOptions, tracingContext },
         });
         return {
             span,
@@ -35756,7 +36509,7 @@ function createTracingClient(options) {
     async function withSpan(name, operationOptions, callback, spanOptions) {
         const { span, updatedOptions } = startSpan(name, operationOptions, spanOptions);
         try {
-            const result = await withContext(updatedOptions.tracingOptions.tracingContext, () => Promise.resolve(callback(updatedOptions, span)));
+            const result = await withContext(updatedOptions.tracingOptions.tracingContext, () => callback(updatedOptions, span));
             span.setStatus({ status: "success" });
             return result;
         }
@@ -35972,6 +36725,66 @@ function wrapAbortSignalLike(abortSignalLike) {
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
+/**
+ * Runs the cleanup callback associated with the response and its request once they are complete.
+ */
+function cleanupOnRequestResponseCompletion(response, cleanup) {
+    const stream = response?.readableStreamBody;
+    const requestCompletion = response ? getRequestCompletion(response) : undefined;
+    const browserResponseCompletion = response ? getResponseBodyCompletion(response) : undefined;
+    let requestDone = requestCompletion === undefined;
+    let nodeResponseDone = !stream || !stream.readable;
+    let browserResponseDone = browserResponseCompletion === undefined;
+    let cleanedUp = false;
+    const cleanupIfComplete = () => {
+        if (cleanedUp || !requestDone || !nodeResponseDone || !browserResponseDone) {
+            return;
+        }
+        cleanedUp = true;
+        cleanup();
+    };
+    const onResponseComplete = () => {
+        stream?.removeListener("end", onResponseComplete);
+        stream?.removeListener("close", onResponseComplete);
+        stream?.removeListener("error", onResponseComplete);
+        nodeResponseDone = true;
+        try {
+            cleanupIfComplete();
+        }
+        catch (error) {
+            logger$o.warning("Error cleaning up after response stream completion", error);
+        }
+    };
+    if (!nodeResponseDone && stream) {
+        stream.once("end", onResponseComplete);
+        stream.once("close", onResponseComplete);
+        stream.once("error", onResponseComplete);
+    }
+    if (requestCompletion) {
+        requestCompletion
+            .then(() => {
+            requestDone = true;
+            return cleanupIfComplete();
+        })
+            .catch((error) => {
+            logger$o.warning("Error cleaning up after request completion", error);
+        });
+    }
+    if (browserResponseCompletion) {
+        browserResponseCompletion
+            .then(() => {
+            browserResponseDone = true;
+            return cleanupIfComplete();
+        })
+            .catch((error) => {
+            logger$o.warning("Error cleaning up after response body completion", error);
+        });
+    }
+    cleanupIfComplete();
+}
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
 const wrapAbortSignalLikePolicyName = "wrapAbortSignalLikePolicy";
 /**
  * Policy that ensure that any AbortSignalLike is wrapped in a native AbortSignal for processing by the pipeline.
@@ -35986,13 +36799,19 @@ function wrapAbortSignalLikePolicy() {
             if (!request.abortSignal) {
                 return next(request);
             }
-            const { abortSignal, cleanup } = wrapAbortSignalLike(request.abortSignal);
+            const originalAbortSignal = request.abortSignal;
+            const { abortSignal, cleanup } = wrapAbortSignalLike(originalAbortSignal);
             request.abortSignal = abortSignal;
+            let response;
             try {
-                return await next(request);
+                response = await next(request);
+                return response;
             }
             finally {
-                cleanup?.();
+                request.abortSignal = originalAbortSignal;
+                if (cleanup) {
+                    cleanupOnRequestResponseCompletion(response, cleanup);
+                }
             }
         },
     };
@@ -36048,15 +36867,21 @@ function createDefaultHttpClient() {
         async sendRequest(request) {
             // we wrap any AbortSignalLike here since the TypeSpec runtime expects a native AbortSignal.
             // 99% of the time, this should be a no-op since a native AbortSignal is passed in.
-            const { abortSignal, cleanup } = request.abortSignal
-                ? wrapAbortSignalLike(request.abortSignal)
+            const originalAbortSignal = request.abortSignal;
+            const { abortSignal, cleanup } = originalAbortSignal
+                ? wrapAbortSignalLike(originalAbortSignal)
                 : {};
+            let response;
             try {
                 request.abortSignal = abortSignal;
-                return await client.sendRequest(request);
+                response = await client.sendRequest(request);
+                return response;
             }
             finally {
-                cleanup?.();
+                request.abortSignal = originalAbortSignal;
+                if (cleanup) {
+                    cleanupOnRequestResponseCompletion(response, cleanup);
+                }
             }
         },
     };
@@ -36404,6 +37229,7 @@ function bearerTokenAuthenticationPolicy(options) {
                     }, parsedClaim);
                     // Send updated request and handle response for RestError
                     if (shouldSendRequest) {
+                        await disposeResponseBody(response);
                         [response, error] = await trySendRequest(request, next);
                     }
                 }
@@ -36418,6 +37244,7 @@ function bearerTokenAuthenticationPolicy(options) {
                     });
                     // Send updated request and handle response for RestError
                     if (shouldSendRequest) {
+                        await disposeResponseBody(response);
                         [response, error] = await trySendRequest(request, next);
                     }
                     // If we get another CAE Claim, we will handle it by default and return whatever value we receive for this
@@ -36441,6 +37268,7 @@ function bearerTokenAuthenticationPolicy(options) {
                             }, parsedClaim);
                             // Send updated request and handle response for RestError
                             if (shouldSendRequest) {
+                                await disposeResponseBody(response);
                                 [response, error] = await trySendRequest(request, next);
                             }
                         }
@@ -37891,6 +38719,14 @@ const logger$l = createClientLogger("core-lro");
  */
 const POLL_INTERVAL_IN_MS = 2000;
 /**
+ * The maximum polling interval, in milliseconds, that can be safely passed to the
+ * platform timer. Node.js clamps a `setTimeout` delay greater than `2147483647`
+ * (the largest 32-bit signed integer) to `1`, which would turn an intended long
+ * delay into a near-continuous polling loop. Server-provided polling intervals
+ * are bounded to this value before being scheduled.
+ */
+const MAX_POLLING_INTERVAL_IN_MS = 2147483647;
+/**
  * The closed set of terminal states.
  */
 const terminalStates = ["succeeded", "canceled", "failed"];
@@ -38049,7 +38885,12 @@ async function pollOperation(inputs) {
         });
         if (!terminalStates.includes(status)) {
             const intervalInMs = getPollingInterval?.(response);
-            if (intervalInMs)
+            // `undefined` means the response carried no polling interval at all, in
+            // which case the current delay is kept. Any other value — including one
+            // that cannot be honored — is routed through `setDelay`, which bounds it
+            // and falls back to the configured interval so a stale server delay is
+            // never reused.
+            if (intervalInMs !== undefined)
                 setDelay(intervalInMs);
             const location = getOperationLocation?.(response, state);
             if (location !== undefined) {
@@ -38199,16 +39040,24 @@ function toOperationStatus(statusCode) {
         return "failed";
     }
 }
+/**
+ * Converts `Retry-After` seconds or date values to milliseconds.
+ *
+ * An absent header returns `undefined`; an unparseable or non-future date
+ * returns `NaN`. The poller handles unusable values and timer bounds.
+ */
 function parseRetryAfter({ rawResponse }) {
     const retryAfter = rawResponse.headers["retry-after"];
-    if (retryAfter !== undefined) {
-        // Retry-After header value is either in HTTP date format, or in seconds
-        const retryAfterInSeconds = parseInt(retryAfter);
-        return isNaN(retryAfterInSeconds)
-            ? calculatePollingIntervalFromDate(new Date(retryAfter))
-            : retryAfterInSeconds * 1000;
+    if (retryAfter === undefined) {
+        return undefined;
     }
-    return undefined;
+    if (/^[0-9]+$/.test(retryAfter)) {
+        return Number(retryAfter) * 1000;
+    }
+    // asctime HTTP dates omit the timezone but must be interpreted as GMT.
+    const retryAfterDate = retryAfter.replace(/^(\w{3} \w{3} {1,2}\d{1,2} \d{2}:\d{2}:\d{2} \d{4})$/, "$1 GMT");
+    const intervalInMs = Date.parse(retryAfterDate) - Date.now();
+    return intervalInMs > 0 ? intervalInMs : Number.NaN;
 }
 function getErrorFromResponse(response) {
     const error = accessBodyProperty(response, "error");
@@ -38221,14 +39070,6 @@ function getErrorFromResponse(response) {
         return;
     }
     return error;
-}
-function calculatePollingIntervalFromDate(retryAfterDate) {
-    const timeNow = Math.floor(new Date().getTime());
-    const retryAfterTime = retryAfterDate.getTime();
-    if (timeNow < retryAfterTime) {
-        return retryAfterTime - timeNow;
-    }
-    return undefined;
 }
 function getStatusFromInitialResponse(inputs) {
     const { response, state, operationLocation } = inputs;
@@ -38297,6 +39138,34 @@ function isOperationError(e) {
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 /**
+ * Bounds a polling interval to the range supported by the platform timer.
+ * Node.js clamps a `setTimeout` delay greater than {@link MAX_POLLING_INTERVAL_IN_MS}
+ * to `1`, which would turn an intended long delay into a near-continuous polling
+ * loop. This guard is applied to every source of the polling interval — the
+ * caller-supplied `intervalInMs` and any server-provided `Retry-After` value —
+ * so invalid or oversized values are never scheduled directly on the timer.
+ */
+function boundPollingInterval(intervalInMs, fallbackIntervalInMs = POLL_INTERVAL_IN_MS) {
+    if (!Number.isFinite(intervalInMs) || intervalInMs < 0) {
+        return fallbackIntervalInMs;
+    }
+    return Math.min(intervalInMs, MAX_POLLING_INTERVAL_IN_MS);
+}
+/**
+ * Bounds a server-provided polling interval, such as one derived from a
+ * `Retry-After` header, to the range supported by the platform timer.
+ *
+ * A value that cannot be honored — unparseable, not finite, or non-positive —
+ * falls back to the caller's configured interval rather than leaving the delay
+ * from an earlier response in effect.
+ */
+function boundServerPollingInterval(intervalInMs, configuredIntervalInMs) {
+    if (!Number.isFinite(intervalInMs) || intervalInMs <= 0) {
+        return configuredIntervalInMs;
+    }
+    return Math.min(intervalInMs, MAX_POLLING_INTERVAL_IN_MS);
+}
+/**
  * Returns a poller factory.
  */
 function buildCreatePoller(inputs) {
@@ -38335,7 +39204,8 @@ function buildCreatePoller(inputs) {
         const handlers = new Map();
         const handleProgressEvents = async () => handlers.forEach((h) => h(state));
         const cancelErrMsg = "Operation was canceled";
-        let currentPollIntervalInMs = intervalInMs;
+        const configuredPollIntervalInMs = boundPollingInterval(intervalInMs);
+        let currentPollIntervalInMs = configuredPollIntervalInMs;
         const poller = {
             get operationState() {
                 return state;
@@ -38444,7 +39314,7 @@ function buildCreatePoller(inputs) {
                     updateState,
                     options: pollOptions,
                     setDelay: (pollIntervalInMs) => {
-                        currentPollIntervalInMs = pollIntervalInMs;
+                        currentPollIntervalInMs = boundServerPollingInterval(pollIntervalInMs, configuredPollIntervalInMs);
                     },
                     setErrorAsResult: !resolveOnUnsuccessful,
                 });
@@ -41890,12 +42760,18 @@ function parseWWWAuthenticateHeader(headerValue) {
                 parsed.tenantId = tenantId;
             }
         }
-        catch (_) {
-            throw new Error(`The challenge authorization URI '${parsed.authorization}' is invalid.`);
+        catch (error) {
+            throw new Error(`The challenge authorization URI '${parsed.authorization}' is invalid.`, {
+                cause: error,
+            });
         }
     }
     return parsed;
 }
+
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+const logger$j = createClientLogger("keyvault-common");
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
@@ -41958,7 +42834,10 @@ async function beginRefresh(getAccessToken, retryIntervalInMs, refreshTimeout) {
  * @returns - a function that reliably produces a valid access token
  */
 function createTokenCycler(credential, tokenCyclerOptions) {
-    let refreshWorker = null;
+    const refreshWorkers = new Map();
+    let activeRefreshes = 0;
+    let refreshGeneration = 0;
+    let tokenGeneration = 0;
     let token = null;
     let tenantId;
     const options = {
@@ -41974,7 +42853,7 @@ function createTokenCycler(credential, tokenCyclerOptions) {
          * Produces true if a refresh job is currently in progress.
          */
         get isRefreshing() {
-            return refreshWorker !== null;
+            return activeRefreshes > 0;
         },
         /**
          * Produces true if the cycler SHOULD refresh (we are within the refresh
@@ -41998,35 +42877,65 @@ function createTokenCycler(credential, tokenCyclerOptions) {
         },
     };
     /**
-     * Starts a refresh job or returns the existing job if one is already
-     * running.
+     * Shares a refresh only when callers have the same cancellation context.
      */
     function refresh(scopes, getTokenOptions) {
-        if (!cycler.isRefreshing) {
-            // We bind `scopes` here to avoid passing it around a lot
-            const tryGetAccessToken = () => credential.getToken(scopes, getTokenOptions);
-            // Take advantage of promise chaining to insert an assignment to `token`
-            // before the refresh can be considered done.
-            refreshWorker = beginRefresh(tryGetAccessToken, options.retryIntervalInMs, 
+        // Equal timeout durations still have different deadlines when requests start at different times.
+        const canShareRefresh = !getTokenOptions.requestOptions?.timeout;
+        const { abortSignal, tenantId: refreshTenantId, claims } = getTokenOptions;
+        if (canShareRefresh) {
+            // The policy scopes each cycler to one challenge; keep tenant and claims isolated as well.
+            for (const worker of refreshWorkers.get(abortSignal) ?? []) {
+                if (worker.tenantId === refreshTenantId && worker.claims === claims) {
+                    return worker.promise;
+                }
+            }
+        }
+        const generation = ++refreshGeneration;
+        const previousTokenGeneration = tokenGeneration;
+        // We bind `scopes` here to avoid passing it around a lot
+        const tryGetAccessToken = () => credential.getToken(scopes, getTokenOptions);
+        activeRefreshes++;
+        // Take advantage of promise chaining to insert an assignment to `token`
+        // before the refresh can be considered done.
+        const worker = {
+            tenantId: refreshTenantId,
+            claims,
+            promise: beginRefresh(tryGetAccessToken, options.retryIntervalInMs, 
             // If we don't have a token, then we should timeout immediately
             token?.expiresOnTimestamp ?? Date.now())
                 .then((_token) => {
-                refreshWorker = null;
-                token = _token;
-                tenantId = getTokenOptions.tenantId;
-                return token;
-            })
-                .catch((reason) => {
-                // We also should reset the refresher if we enter a failed state.  All
-                // existing awaiters will throw, but subsequent requests will start a
-                // new retry chain.
-                refreshWorker = null;
-                token = null;
-                tenantId = undefined;
+                if (generation > tokenGeneration) {
+                    token = _token;
+                    tenantId = refreshTenantId;
+                    tokenGeneration = generation;
+                }
+                return _token;
+            }, (reason) => {
+                // A credential may reuse the same token object across successful refreshes.
+                if (tokenGeneration === previousTokenGeneration) {
+                    token = null;
+                    tenantId = undefined;
+                }
                 throw reason;
-            });
+            })
+                .finally(() => {
+                activeRefreshes--;
+                const workers = refreshWorkers.get(abortSignal);
+                if (workers?.delete(worker) && workers.size === 0) {
+                    refreshWorkers.delete(abortSignal);
+                }
+            }),
+        };
+        if (canShareRefresh) {
+            let workers = refreshWorkers.get(abortSignal);
+            if (!workers) {
+                workers = new Set();
+                refreshWorkers.set(abortSignal, workers);
+            }
+            workers.add(worker);
         }
-        return refreshWorker;
+        return worker.promise;
     }
     return async (scopes, tokenOptions) => {
         //
@@ -42053,7 +42962,9 @@ function createTokenCycler(credential, tokenCyclerOptions) {
             return refresh(scopes, tokenOptions);
         }
         if (cycler.shouldRefresh) {
-            refresh(scopes, tokenOptions);
+            refresh(scopes, tokenOptions).catch(() => {
+                logger$j.warning("Failed to refresh access token in the background.");
+            });
         }
         return token;
     };
@@ -42061,21 +42972,46 @@ function createTokenCycler(credential, tokenCyclerOptions) {
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
-const logger$j = createClientLogger("keyvault-common");
-
-// Copyright (c) Microsoft Corporation.
-// Licensed under the MIT License.
-function verifyChallengeResource(scope, request) {
-    let scopeAsUrl;
+function getChallengeResourceHostname(scope) {
+    const invalidScopeMessage = "The challenge contains an invalid scope.";
+    // Check the original authority before URL parsing normalizes ambiguous input.
+    const authority = /^[a-z][a-z\d+.-]*:\/\/([^/?#]+)/i.exec(scope)?.[1];
+    if (!authority || authority.includes("@") || authority.includes("%")) {
+        throw new Error(invalidScopeMessage);
+    }
+    for (const character of scope) {
+        if (character <= " " || character === "\u007f" || character === "\\") {
+            throw new Error(invalidScopeMessage);
+        }
+    }
+    let resourceHostname;
     try {
-        scopeAsUrl = new URL(scope);
+        resourceHostname = new URL(scope).hostname;
     }
-    catch (e) {
-        throw new Error(`The challenge contains invalid scope '${scope}'`);
+    catch {
+        throw new Error(invalidScopeMessage);
     }
+    if (!resourceHostname) {
+        throw new Error(invalidScopeMessage);
+    }
+    return resourceHostname;
+}
+function verifyChallengeResource(resourceHostname, request) {
     const requestUrl = new URL(request.url);
-    if (!requestUrl.hostname.endsWith(`.${scopeAsUrl.hostname}`)) {
-        throw new Error(`The challenge resource '${scopeAsUrl.hostname}' does not match the requested domain. Set disableChallengeResourceVerification to true in your client options to disable. See https://aka.ms/azsdk/blog/vault-uri for more information.`);
+    if (requestUrl.protocol !== "https:") {
+        throw new Error("The request URL must use HTTPS.");
+    }
+    if (!requestUrl.hostname.endsWith(`.${resourceHostname}`)) {
+        throw new Error(`The challenge resource '${resourceHostname}' does not match the requested domain. Set disableChallengeResourceVerification to true in your client options to disable. See https://aka.ms/azsdk/blog/vault-uri for more information.`);
+    }
+}
+function verifyChallengeOrigin(requestOrigin, request) {
+    const requestUrl = new URL(request.url);
+    if (requestUrl.protocol !== "https:") {
+        throw new Error("The request URL must use HTTPS.");
+    }
+    if (requestUrl.origin !== requestOrigin) {
+        throw new Error(`The challenge origin '${requestOrigin}' does not match the requested domain. This request targeted '${requestUrl.origin}'.`);
     }
 }
 /**
@@ -42085,10 +43021,10 @@ const keyVaultAuthenticationPolicyName = "keyVaultAuthenticationPolicy";
 /**
  * A custom implementation of the bearer-token authentication policy that handles Key Vault and CAE challenges.
  *
- * Key Vault supports other authentication schemes, but we ensure challenge authentication
- * is used by first sending a copy of the request, without authorization or content.
+ * This policy uses challenge authentication, withholding the initial request body
+ * until the service's challenge has been validated.
  *
- * when the challenge is received, it will be authenticated and used to send the original
+ * When the challenge is received, it will be authenticated and used to send the original
  * request with authorization.
  *
  * Following the first request of a client, follow-up requests will get the cached token
@@ -42097,8 +43033,11 @@ const keyVaultAuthenticationPolicyName = "keyVaultAuthenticationPolicy";
  */
 function keyVaultAuthenticationPolicy(credential, options = {}) {
     const { disableChallengeResourceVerification } = options;
-    let challengeState = { status: "none" };
-    const getAccessToken = createTokenCycler(credential);
+    let cachedChallenge;
+    // Pending acquisitions can reuse an earlier cached object, so identity alone cannot detect updates.
+    let cachedChallengeRevision = 0;
+    const pendingChallenges = new Map();
+    const pendingCaeChallenges = new WeakMap();
     function requestToOptions(request) {
         return {
             abortSignal: request.abortSignal,
@@ -42108,47 +43047,33 @@ function keyVaultAuthenticationPolicy(credential, options = {}) {
             tracingOptions: request.tracingOptions,
         };
     }
-    async function authorizeRequest(request) {
-        const requestOptions = requestToOptions(request);
-        switch (challengeState.status) {
-            case "none":
-                challengeState = {
-                    status: "started",
-                    originalBody: request.body,
-                };
-                request.body = null;
-                break;
-            case "started":
-                break; // Retry, we should not overwrite the original body
-            case "complete": {
-                const token = await getAccessToken(challengeState.scopes, {
-                    ...requestOptions,
-                    enableCae: true,
-                    tenantId: challengeState.tenantId,
-                });
-                if (token) {
-                    request.headers.set("authorization", `Bearer ${token.token}`);
-                }
-                break;
-            }
+    async function authorizeRequestWithChallenge(request, state, claims) {
+        // The resource-verification opt-out must not permit cross-origin token reuse.
+        verifyChallengeOrigin(state.requestOrigin, request);
+        if (state.resourceHostname !== undefined) {
+            verifyChallengeResource(state.resourceHostname, request);
         }
+        const token = await state.getAccessToken(state.scopes, {
+            ...requestToOptions(request),
+            enableCae: true,
+            tenantId: state.tenantId,
+            claims,
+        });
+        if (state.resourceHostname !== undefined) {
+            verifyChallengeResource(state.resourceHostname, request);
+        }
+        verifyChallengeOrigin(state.requestOrigin, request);
+        request.headers.set("Authorization", `Bearer ${token.token}`);
     }
-    async function handleChallenge(request, response, next) {
+    async function handleChallenge(request, response) {
         // If status is not 401, this is a no-op
         if (response.status !== 401) {
-            return response;
+            return undefined;
         }
-        if (request.body === null && challengeState.status === "started") {
-            // Reset the original body before doing anything else.
-            // Note: If successful status will be "complete", otherwise "none" will
-            // restart the process.
-            request.body = challengeState.originalBody;
-        }
-        const getTokenOptions = requestToOptions(request);
         const challenge = response.headers.get("WWW-Authenticate");
         if (!challenge) {
             logger$j.warning("keyVaultAuthentication policy encountered a 401 response without a corresponding WWW-Authenticate header. This is unexpected. Not handling the 401 response.");
-            return response;
+            return undefined;
         }
         const parsedChallenge = parseWWWAuthenticateHeader(challenge);
         const scope = parsedChallenge.resource
@@ -42156,39 +43081,60 @@ function keyVaultAuthenticationPolicy(credential, options = {}) {
             : parsedChallenge.scope;
         if (!scope) {
             // Cannot handle this kind of challenge here (if scope is not present, may be a CAE challenge)
-            return response;
+            return undefined;
         }
-        if (!disableChallengeResourceVerification) {
-            verifyChallengeResource(scope, request);
+        const resourceHostname = disableChallengeResourceVerification
+            ? undefined
+            : getChallengeResourceHostname(scope);
+        if (resourceHostname !== undefined) {
+            verifyChallengeResource(resourceHostname, request);
         }
-        const accessToken = await getAccessToken([scope], {
-            ...getTokenOptions,
-            enableCae: true,
-            tenantId: parsedChallenge.tenantId,
-        });
-        if (!accessToken) {
-            // No access token provided, treat as no-op
-            return response;
+        const previousRevision = cachedChallengeRevision;
+        let state = cachedChallenge;
+        const pendingKey = JSON.stringify([scope, parsedChallenge.tenantId]);
+        let pending;
+        if (!state || state.scopes[0] !== scope || state.tenantId !== parsedChallenge.tenantId) {
+            pending = pendingChallenges.get(pendingKey);
+            if (!pending) {
+                pending = {
+                    challenge: {
+                        scopes: [scope],
+                        tenantId: parsedChallenge.tenantId,
+                        resourceHostname,
+                        requestOrigin: new URL(request.url).origin,
+                        getAccessToken: createTokenCycler(credential),
+                    },
+                    requests: 0,
+                };
+                pendingChallenges.set(pendingKey, pending);
+            }
+            pending.requests++;
+            state = pending.challenge;
         }
-        request.headers.set("Authorization", `Bearer ${accessToken.token}`);
-        challengeState = {
-            status: "complete",
-            scopes: [scope],
-            tenantId: parsedChallenge.tenantId,
-        };
-        // We have a token now, so try send the request again
-        return next(request);
+        try {
+            await authorizeRequestWithChallenge(request, state);
+            // Do not replace a successful context until acquisition succeeds, or undo a concurrent update.
+            if (cachedChallengeRevision === previousRevision && cachedChallenge !== state) {
+                cachedChallenge = state;
+                cachedChallengeRevision++;
+            }
+            return state;
+        }
+        finally {
+            if (pending && --pending.requests === 0) {
+                pendingChallenges.delete(pendingKey);
+            }
+        }
     }
-    async function handleCaeChallenge(request, response, next) {
+    async function handleCaeChallenge(request, response, next, state) {
         // Cannot handle CAE challenge if a regular challenge has not been completed first
-        if (challengeState.status !== "complete") {
+        if (!state) {
             return response;
         }
         // If status is not 401, this is a no-op
         if (response.status !== 401) {
             return response;
         }
-        const getTokenOptions = requestToOptions(request);
         const challenge = response.headers.get("WWW-Authenticate");
         if (!challenge) {
             return response;
@@ -42197,26 +43143,67 @@ function keyVaultAuthenticationPolicy(credential, options = {}) {
         if (error !== "insufficient_claims" || base64EncodedClaims === undefined) {
             return response;
         }
-        const claims = atob(base64EncodedClaims);
-        const accessToken = await getAccessToken(challengeState.scopes, {
-            ...getTokenOptions,
-            enableCae: true,
-            tenantId: challengeState.tenantId,
-            claims,
-        });
-        request.headers.set("Authorization", `Bearer ${accessToken.token}`);
+        const claims = uint8ArrayToString(stringToUint8Array(base64EncodedClaims, "base64"), "utf-8");
+        const previousRevision = cachedChallengeRevision;
+        // Do not let a caller from a newer cache revision join and promote an older acquisition.
+        const pendingKey = JSON.stringify([claims, previousRevision]);
+        let stateChallenges = pendingCaeChallenges.get(state);
+        if (!stateChallenges) {
+            stateChallenges = new Map();
+            pendingCaeChallenges.set(state, stateChallenges);
+        }
+        let pending = stateChallenges.get(pendingKey);
+        if (!pending) {
+            pending = {
+                challenge: { ...state, getAccessToken: createTokenCycler(credential) },
+                requests: 0,
+            };
+            stateChallenges.set(pendingKey, pending);
+        }
+        pending.requests++;
+        try {
+            await authorizeRequestWithChallenge(request, pending.challenge, claims);
+            if (cachedChallengeRevision === previousRevision && cachedChallenge === state) {
+                cachedChallenge = pending.challenge;
+                cachedChallengeRevision++;
+            }
+        }
+        finally {
+            if (--pending.requests === 0) {
+                stateChallenges.delete(pendingKey);
+                if (stateChallenges.size === 0) {
+                    pendingCaeChallenges.delete(state);
+                }
+            }
+        }
         return next(request);
     }
     async function sendRequest(request, next) {
-        // Add token if possible
-        await authorizeRequest(request);
-        // Try send request (first attempt)
-        let response = await next(request);
-        // Handle standard challenge if present
-        response = await handleChallenge(request, response, next);
-        // Handle CAE challenge if present
-        response = await handleCaeChallenge(request, response, next);
-        return response;
+        // Keep the authentication context and anonymous request body local to this operation.
+        let state = cachedChallenge;
+        let response;
+        if (state) {
+            await authorizeRequestWithChallenge(request, state);
+            response = await next(request);
+        }
+        else {
+            const originalBody = request.body;
+            request.body = null;
+            try {
+                response = await next(request);
+            }
+            finally {
+                if (request.body === null) {
+                    request.body = originalBody;
+                }
+            }
+        }
+        const challengedState = await handleChallenge(request, response);
+        if (challengedState) {
+            state = challengedState;
+            response = await next(request);
+        }
+        return handleCaeChallenge(request, response, next, state);
     }
     return {
         name: keyVaultAuthenticationPolicyName,
@@ -42244,7 +43231,9 @@ function parseKeyVaultIdentifier(collection, identifier) {
         baseUri = new URL(identifier);
     }
     catch (e) {
-        throw new Error(`Invalid ${collection} identifier: ${identifier}. Not a valid URI`);
+        throw new Error(`Invalid ${collection} identifier: ${identifier}. Not a valid URI`, {
+            cause: e,
+        });
     }
     // Path is of the form '/collection/name[/version]'
     const segments = (baseUri.pathname || "").split("/");
@@ -44023,7 +45012,7 @@ class ChainedTokenCredential {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44166,7 +45155,7 @@ class Serializer {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44230,7 +45219,7 @@ const ATTRIBUTE_TOKENS = "attribute_tokens";
  */
 const POPUP_ORIGIN_CHECK_DONE = "pocd";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44317,8 +45306,6 @@ const AADAuthority = {
  * Claims request keys
  */
 const ClaimsRequestKeys = {
-    ACCESS_TOKEN: "access_token",
-    XMS_CC: "xms_cc",
     ID_TOKEN: "id_token",
     SIGNIN_STATE: "signin_state",
     LOGIN_HINT: "login_hint",
@@ -44483,7 +45470,7 @@ const EncodingTypes = {
     UTF8: "utf-8",
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44512,7 +45499,7 @@ function createAuthError(code, correlationId, additionalMessage) {
     return new AuthError(code, correlationId, additionalMessage || getDefaultErrorMessage(code));
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -44535,7 +45522,7 @@ function createClientAuthError(errorCode, correlationId, additionalMessage) {
     return new ClientAuthError(errorCode, correlationId, additionalMessage);
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44570,7 +45557,7 @@ const methodNotImplemented = "method_not_implemented";
 const resourceParameterRequired = "resource_parameter_required";
 const misplacedResourceParam = "misplaced_resource_parameter";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -44608,7 +45595,7 @@ function buildClientInfoFromHomeAccountId(homeAccountId) {
     };
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -44674,7 +45661,7 @@ function getJWSPayload(authToken, correlationId) {
     return matches[2];
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -44762,7 +45749,7 @@ function updateAccountTenantProfileData(baseAccountInfo, tenantProfile, idTokenC
     return updatedAccountInfo;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44776,7 +45763,7 @@ const AuthorityType = {
     Ciam: 3,
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44798,7 +45785,7 @@ function getTenantIdFromIdTokenClaims(idTokenClaims) {
     return null;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -44817,7 +45804,7 @@ const ProtocolMode = {
      */
     OIDC: "OIDC"};
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /**
  * Returns the AccountInfo interface for this account.
  * @internal
@@ -44966,10 +45953,10 @@ function isAccountEntity(entity) {
         entity.hasOwnProperty("authorityType"));
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 const postRequestFailed = "post_request_failed";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -44989,7 +45976,7 @@ function createClientConfigurationError(errorCode, correlationId) {
     return new ClientConfigurationError(errorCode, correlationId);
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45029,7 +46016,7 @@ function getResponseHeader(headers, name) {
     return headerName === undefined ? undefined : headers[headerName];
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45054,7 +46041,7 @@ const invalidDpopHtu = "invalid_dpop_htu";
 const invalidDpopNonce = "invalid_dpop_nonce";
 const dpopMissingResourceContext = "dpop_missing_resource_context";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45066,7 +46053,7 @@ function isOpenIdConfigResponse(response) {
         response.hasOwnProperty("jwks_uri"));
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45146,12 +46133,18 @@ class StringUtils {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
  */
+// Matches ASCII controls, space, DEL, backslash, or the userinfo separator (@).
+const UNSAFE_AUTHORITY = /[\x00-\x20\x7f\\@]/;
+const DEFAULT_PORTS = {
+    "https:": ":443",
+    "http:": ":80",
+};
 /**
  * Url object class which can perform various transformations on url strings.
  */
@@ -45267,6 +46260,29 @@ class UrlString {
             AbsolutePath: match[5],
             QueryString: match[7],
         };
+        let parsedUrl;
+        try {
+            parsedUrl = new URL(this.urlString);
+        }
+        catch {
+            throw createClientConfigurationError(urlParseError, this.correlationId);
+        }
+        const host = urlComponents.HostNameAndPort?.toLowerCase();
+        const schemeAndAuthority = `${urlComponents.Protocol}//${host}`;
+        const defaultPort = DEFAULT_PORTS[parsedUrl.protocol] ?? "";
+        /*
+         * Cross-check the original host; reparsing parsedUrl would hide parser differences.
+         * URL has validated IPv6 syntax, so only bracketed hosts need a normalization comparison.
+         */
+        const hostMatches = host === parsedUrl.host ||
+            host === `${parsedUrl.host}${defaultPort}` ||
+            (host?.startsWith("[") &&
+                new URL(`${urlComponents.Protocol}//${host}`).host ===
+                    parsedUrl.host);
+        // Check authority ambiguity without restricting resource paths, queries, or fragments.
+        if (UNSAFE_AUTHORITY.test(schemeAndAuthority) || !hostMatches) {
+            throw createClientConfigurationError(urlParseError, this.correlationId);
+        }
         let pathSegments = urlComponents.AbsolutePath.split("/");
         pathSegments = pathSegments.filter((val) => val && val.length > 0); // remove empty elements
         urlComponents.PathSegments = pathSegments;
@@ -45304,7 +46320,7 @@ class UrlString {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -45458,7 +46474,7 @@ function getCloudDiscoveryMetadataFromNetworkResponse(response, authorityHost) {
     return null;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45467,7 +46483,7 @@ const AzureCloudInstance = {
     // AzureCloudInstance is not specified.
     None: "none"};
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45477,7 +46493,7 @@ function isCloudInstanceDiscoveryResponse(response) {
         response.hasOwnProperty("metadata"));
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45487,7 +46503,7 @@ function isCloudInstanceDiscoveryErrorResponse(response) {
         response.hasOwnProperty("error_description"));
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45549,7 +46565,7 @@ const RegionDiscoveryGetCurrentVersion = "regionDiscoveryGetCurrentVersion";
  */
 const CacheManagerGetRefreshToken = "cacheManagerGetRefreshToken";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45585,7 +46601,8 @@ const invoke = (callback, eventName, logger, telemetryClient, correlationId) => 
         catch (e) {
             logger.trace(`Error occurred in '${eventName}'`, correlationId);
             try {
-                logger.trace(JSON.stringify(e), correlationId);
+                // Prevent numeric error details from being treated as minified log hashes.
+                logger.tracePii(`Error details: '${JSON.stringify(e)}'`, correlationId);
             }
             catch (e) {
                 logger.trace("Unable to print error message.", correlationId);
@@ -45629,7 +46646,7 @@ const invokeAsync = (callback, eventName, logger, telemetryClient, correlationId
             .catch((e) => {
             logger.trace(`Error occurred in '${eventName}'`, correlationId);
             try {
-                logger.trace(JSON.stringify(e), correlationId);
+                logger.tracePii(`Error details: '${JSON.stringify(e)}'`, correlationId);
             }
             catch (e) {
                 logger.trace("Unable to print error message.", correlationId);
@@ -45642,12 +46659,26 @@ const invokeAsync = (callback, eventName, logger, telemetryClient, correlationId
     };
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
  */
+// Starts with an ASCII letter; remaining characters are ASCII letters, digits, or hyphens.
+const REGION_NAME_PATTERN = /^[a-z][a-z0-9-]*$/i;
+// A region becomes a DNS label, limited to 63 octets by RFC 1035 section 2.3.4.
+const MAX_REGION_NAME_LENGTH = 63;
+/**
+ * Whether a region can safely be used as a single DNS label.
+ */
+function isValidRegion(region) {
+    return (typeof region === "string" &&
+        region.length <= MAX_REGION_NAME_LENGTH &&
+        REGION_NAME_PATTERN.test(region) &&
+        // Keep the trailing-hyphen rule explicit rather than complicating the pattern.
+        !region.endsWith("-"));
+}
 class RegionDiscovery {
     constructor(networkInterface, logger, performanceClient, correlationId) {
         this.networkInterface = networkInterface;
@@ -45707,12 +46738,16 @@ class RegionDiscovery {
             regionDiscoveryMetadata.region_source =
                 RegionDiscoverySources.ENVIRONMENT_VARIABLE;
         }
-        // If no region was auto detected from the environment or from the IMDS endpoint, mark the attempt as a FAILED_AUTO_DETECTION
-        if (!autodetectedRegionName) {
+        // Untrusted discovery values must be a single DNS label before becoming a host prefix.
+        if (!autodetectedRegionName || !isValidRegion(autodetectedRegionName)) {
+            if (autodetectedRegionName) {
+                this.logger.warning("Region discovery returned an invalid region. Using the global authority.", this.correlationId);
+            }
             regionDiscoveryMetadata.region_source =
                 RegionDiscoverySources.FAILED_AUTO_DETECTION;
+            return null;
         }
-        return autodetectedRegionName || null;
+        return autodetectedRegionName;
     }
     /**
      * Make the call to the IMDS endpoint
@@ -45753,7 +46788,84 @@ RegionDiscovery.IMDS_OPTIONS = {
     },
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
+
+/*
+ * Copyright (c) Microsoft Corporation. All rights reserved.
+ * Licensed under the MIT License.
+ */
+/** Optional ID-token claims added by the library, not requirements for renewal. */
+const DEFAULT_ID_TOKEN_CLAIMS = {
+    [ClaimsRequestKeys.SIGNIN_STATE]: { essential: false },
+    [ClaimsRequestKeys.LOGIN_HINT]: { essential: false },
+    [ClaimsRequestKeys.TENANT_REGION_SUB_SCOPE]: { essential: false },
+};
+/** Matches the broker-parameter presence used by the outgoing claims builder. */
+function shouldSkipBrokerClaims(request) {
+    return !!(request.skipBrokerClaims &&
+        (request.embeddedClientId ||
+            request.extraParameters?.[BROKER_CLIENT_ID]));
+}
+/** Parses claims without including their potentially sensitive contents in errors. */
+function parseClaims(claims, correlationId = "") {
+    let parsed;
+    try {
+        parsed = JSON.parse(claims);
+    }
+    catch {
+        throw createClientConfigurationError(invalidClaims, correlationId);
+    }
+    if (!isPlainObject$1(parsed)) {
+        throw createClientConfigurationError(invalidClaims, correlationId);
+    }
+    return parsed;
+}
+/** Narrows JSON objects for claims processing. */
+function isPlainObject$1(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+/** Applies configured capabilities before both cache lookup and token acquisition. */
+function mergeClientCapabilities(claims, clientCapabilities, correlationId = "", request) {
+    if (!clientCapabilities?.length ||
+        (request && shouldSkipBrokerClaims(request))) {
+        return claims;
+    }
+    const parsed = claims ? parseClaims(claims, correlationId) : {};
+    const access = parsed.access_token;
+    const capability = isPlainObject$1(access) ? access.xms_cc : undefined;
+    if ((access !== undefined && !isPlainObject$1(access)) ||
+        (capability !== undefined && !isPlainObject$1(capability)) ||
+        (isPlainObject$1(capability) &&
+            capability.values !== undefined &&
+            (!Array.isArray(capability.values) ||
+                capability.values.some((value) => typeof value !== "string")))) {
+        throw createClientConfigurationError(invalidClaims, correlationId);
+    }
+    return JSON.stringify({
+        ...parsed,
+        access_token: {
+            ...(isPlainObject$1(access) ? access : {}),
+            xms_cc: {
+                ...(isPlainObject$1(capability) ? capability : {}),
+                values: clientCapabilities,
+            },
+        },
+    });
+}
+/** Merges client-originated claims with precedence on conflicting fields. */
+function deepMergeClaims(baseClaims, claimsToMerge) {
+    const merged = { ...baseClaims };
+    for (const [key, value] of Object.entries(claimsToMerge)) {
+        const baseValue = merged[key];
+        merged[key] =
+            isPlainObject$1(baseValue) && isPlainObject$1(value)
+                ? deepMergeClaims(baseValue, value)
+                : value;
+    }
+    return merged;
+}
+
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -45808,7 +46920,7 @@ function delay(t, value) {
     return new Promise((resolve) => setTimeout(() => resolve(value), t));
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -46095,7 +47207,7 @@ function serializeAttributeTokens(attributeTokens) {
     return [...attributeTokens].sort().join(" ");
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -46108,6 +47220,7 @@ function serializeAttributeTokens(attributeTokens) {
  */
 class Authority {
     constructor(authority, networkInterface, cacheManager, authorityOptions, logger, correlationId, performanceClient, managedIdentity) {
+        this.correlationId = correlationId;
         this.canonicalAuthority = authority;
         this._canonicalAuthority.validateAsUri();
         this.networkInterface = networkInterface;
@@ -46120,7 +47233,6 @@ class Authority {
         };
         this.logger = logger;
         this.performanceClient = performanceClient;
-        this.correlationId = correlationId;
         this.managedIdentity = managedIdentity || false;
         this.regionDiscovery = new RegionDiscovery(networkInterface, this.logger, this.performanceClient, this.correlationId);
     }
@@ -46169,6 +47281,9 @@ class Authority {
      * Sets canonical authority.
      */
     set canonicalAuthority(url) {
+        if (url && (url.includes("?") || url.includes("#"))) {
+            throw createClientConfigurationError(urlParseError, this.correlationId);
+        }
         this._canonicalAuthority = new UrlString(url, this.correlationId);
         this._canonicalAuthority.validateAsUri();
         this._canonicalAuthorityUrlComponents = null;
@@ -46664,7 +47779,8 @@ class Authority {
      * @param hasHardcodedMetadata boolean
      */
     async getCloudDiscoveryMetadataFromNetwork() {
-        const instanceDiscoveryEndpoint = `${AAD_INSTANCE_DISCOVERY_ENDPT}${this.canonicalAuthority}oauth2/v2.0/authorize`;
+        const authorizationEndpoint = encodeURIComponent(`${this.canonicalAuthority}oauth2/v2.0/authorize`);
+        const instanceDiscoveryEndpoint = `${AAD_INSTANCE_DISCOVERY_ENDPT}${authorizationEndpoint}`;
         const options = {};
         /*
          * TODO: Add a timeout if the authority exists in our library's
@@ -46673,9 +47789,15 @@ class Authority {
         let match = null;
         try {
             const response = await this.networkInterface.sendGetRequestAsync(instanceDiscoveryEndpoint, options);
+            if (!(response.status >= 200 && response.status < 300)) {
+                return null;
+            }
             let typedResponseBody;
             let metadata;
             if (isCloudInstanceDiscoveryResponse(response.body)) {
+                if ("error" in response.body) {
+                    return null;
+                }
                 typedResponseBody =
                     response.body;
                 metadata = typedResponseBody.metadata;
@@ -46691,8 +47813,7 @@ class Authority {
                 }
                 this.logger.warning(`The CloudInstanceDiscoveryErrorResponse error is '${typedResponseBody.error}'`, this.correlationId);
                 this.logger.warning(`The CloudInstanceDiscoveryErrorResponse error description is '${typedResponseBody.error_description}'`, this.correlationId);
-                this.logger.warning("Setting the value of the CloudInstanceDiscoveryMetadata (returned from the network, correlationId) to []", this.correlationId);
-                metadata = [];
+                return null;
             }
             else {
                 this.logger.error("AAD did not return a CloudInstanceDiscoveryResponse or CloudInstanceDiscoveryErrorResponse", this.correlationId);
@@ -46700,6 +47821,19 @@ class Authority {
             }
             this.logger.verbose("Attempting to find a match between the developer's authority and the CloudInstanceDiscoveryMetadata returned from the network request.", this.correlationId);
             match = getCloudDiscoveryMetadataFromNetworkResponse(metadata, this.hostnameAndPort);
+            if (!match) {
+                const endpoint = new URL(typedResponseBody.tenant_discovery_endpoint);
+                // Only a successful discovery response bound to this host can attest a custom domain.
+                if (endpoint.protocol !== "https:" ||
+                    endpoint.origin !==
+                        new URL(this.canonicalAuthority).origin ||
+                    endpoint.username ||
+                    endpoint.password ||
+                    endpoint.search ||
+                    endpoint.hash) {
+                    return null;
+                }
+            }
         }
         catch (error) {
             if (error instanceof AuthError) {
@@ -46948,6 +48082,9 @@ class Authority {
      * @param region string
      */
     static buildRegionalAuthorityString(host, region, correlationId, queryString) {
+        if (!isValidRegion(region)) {
+            throw createClientConfigurationError(urlParseError, correlationId);
+        }
         // Create and validate a Url string object with the initial authority string
         const authorityUrlInstance = new UrlString(host, correlationId);
         authorityUrlInstance.validateAsUri();
@@ -46958,7 +48095,7 @@ class Authority {
         }
         // Include the query string portion of the url
         const url = UrlString.constructAuthorityUriFromObject({
-            ...authorityUrlInstance.getUrlComponents(),
+            ...authorityUrlParts,
             HostNameAndPort: hostNameAndPort,
         }, correlationId).urlString;
         // Add the query string if a query string was provided
@@ -47063,7 +48200,7 @@ function buildStaticAuthorityOptions(authOptions) {
     };
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -47097,7 +48234,7 @@ async function createDiscoveredInstance(authorityUri, networkClient, cacheManage
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -47293,7 +48430,7 @@ class ScopeSet {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -47416,13 +48553,13 @@ function addSid(parameters, sid) {
  * @param clientCapabilities - The client capabilities from configuration
  * @param skipBrokerClaims - When true and BROKER_CLIENT_ID is present, excludes clientCapabilities from claims
  * @param claimsToMerge - Optional client-originated claims JSON string (e.g. `claimsFromClient`) deep-merged into `claims` with precedence on conflicts
+ * @param brokerRequest - Explicit broker context, independent of parameter insertion order
  */
-function addClaims(parameters, correlationId, claims, clientCapabilities, skipBrokerClaims, claimsToMerge) {
-    // Skip clientCapabilities if skipBrokerClaims is set to true and this is a brokered authentication flow
-    const configClaims = skipBrokerClaims && parameters.has(BROKER_CLIENT_ID)
-        ? undefined
-        : clientCapabilities;
-    const mergedClaims = buildMergedClaims(claims, configClaims, correlationId, claimsToMerge);
+function addClaims(parameters, correlationId, claims, clientCapabilities, skipBrokerClaims, claimsToMerge, brokerRequest) {
+    const mergedClaims = buildMergedClaims(claims, clientCapabilities, correlationId, claimsToMerge, brokerRequest ?? {
+        skipBrokerClaims,
+        embeddedClientId: parameters.get(BROKER_CLIENT_ID),
+    });
     parameters.set(CLAIMS, mergedClaims);
 }
 /**
@@ -47615,72 +48752,6 @@ function addExtraParameters(parameters, extraParams) {
     });
 }
 /**
- * Default optional idToken claims requested on all auth requests.
- * signin_state enables KMSI detection; login_hint enables login hint propagation;
- * tenant_region_sub_scope identifies the sovereign enclave a tenant belongs to.
- */
-const DEFAULT_ID_TOKEN_CLAIMS = {
-    [ClaimsRequestKeys.SIGNIN_STATE]: { essential: false },
-    [ClaimsRequestKeys.LOGIN_HINT]: { essential: false },
-    [ClaimsRequestKeys.TENANT_REGION_SUB_SCOPE]: {
-        essential: false,
-    },
-};
-/**
- * Parses a claims JSON string into an object, throwing a ClientConfigurationError
- * (error code `invalid_claims`) if the value is not a valid JSON object. The raw
- * claims value is never included in the error - it may contain sensitive data.
- * @param claims - Claims JSON string. Must be valid JSON representing an object.
- * @param correlationId - The request correlation id
- * @returns The parsed claims object
- */
-function parseClaims(claims, correlationId = "") {
-    let parsed;
-    try {
-        parsed = JSON.parse(claims);
-    }
-    catch (e) {
-        // Malformed JSON
-        throw createClientConfigurationError(invalidClaims, correlationId);
-    }
-    if (!isPlainObject$1(parsed)) {
-        // Valid JSON, but not an object (e.g. an array, a scalar, or the literal `null`).
-        throw createClientConfigurationError(invalidClaims, correlationId);
-    }
-    return parsed;
-}
-/**
- * Type guard for a non-null, non-array object (a JSON "object" value).
- * @param value - The value to test
- * @returns True when value is a plain object that can be deep-merged
- */
-function isPlainObject$1(value) {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-/**
- * Recursively deep-merges two parsed claims objects. Nested objects are merged key-by-key;
- * for any other value type (arrays, scalars, null) the value from `claimsToMerge` replaces
- * the base. This mirrors the deep merge used by msal-dotnet so that, for example, a server
- * `access_token` challenge and a client-originated `access_token` claim are combined rather
- * than one clobbering the other.
- * @param baseClaims - The parsed base claims object
- * @param claimsToMerge - The parsed claims object merged in with precedence
- * @returns The deep-merged claims object
- */
-function deepMergeClaims(baseClaims, claimsToMerge) {
-    const merged = { ...baseClaims };
-    for (const [key, mergeInValue] of Object.entries(claimsToMerge)) {
-        const baseValue = merged[key];
-        if (isPlainObject$1(baseValue) && isPlainObject$1(mergeInValue)) {
-            merged[key] = deepMergeClaims(baseValue, mergeInValue);
-        }
-        else {
-            merged[key] = mergeInValue;
-        }
-    }
-    return merged;
-}
-/**
  * Parses claims JSON, optionally deep-merges a second client-originated claims string
  * (`claimsToMerge`, e.g. `claimsFromClient`) with precedence on conflicting keys, merges
  * default optional idToken claims (signin_state, login_hint, tenant_region_sub_scope), and appends client
@@ -47692,9 +48763,10 @@ function deepMergeClaims(baseClaims, claimsToMerge) {
  * @param claimsToMerge - Optional second claims JSON string (e.g. client-originated `claimsFromClient`)
  * deep-merged into `claims` with precedence on conflicts; parsed and validated when present. Nested
  * objects are merged recursively; arrays and scalar values are replaced.
+ * @param brokerRequest - Broker fields used to apply the shared capability policy
  * @returns Merged claims JSON string
  */
-function buildMergedClaims(claims, clientCapabilities, correlationId = "", claimsToMerge) {
+function buildMergedClaims(claims, clientCapabilities, correlationId = "", claimsToMerge, brokerRequest) {
     // Parse provided claims into JSON object or initialize empty object
     let mergedClaims = claims ? parseClaims(claims, correlationId) : {};
     // Deep-merge client-originated claims (e.g. `claimsFromClient`) with precedence on conflicts
@@ -47711,18 +48783,8 @@ function buildMergedClaims(claims, clientCapabilities, correlationId = "", claim
             idTokenClaims[key] = value;
         }
     }
-    // Add client capabilities
-    if (clientCapabilities && clientCapabilities.length > 0) {
-        if (!Object.prototype.hasOwnProperty.call(mergedClaims, ClaimsRequestKeys.ACCESS_TOKEN)) {
-            // Add access_token key to claims object
-            mergedClaims[ClaimsRequestKeys.ACCESS_TOKEN] = {};
-        }
-        // Add xms_cc claim with provided clientCapabilities to access_token key
-        mergedClaims[ClaimsRequestKeys.ACCESS_TOKEN][ClaimsRequestKeys.XMS_CC] = {
-            values: clientCapabilities,
-        };
-    }
-    return JSON.stringify(mergedClaims);
+    const serializedClaims = JSON.stringify(mergedClaims);
+    return (mergeClientCapabilities(serializedClaims, clientCapabilities, correlationId, brokerRequest) ?? serializedClaims);
 }
 /**
  * adds `username` for Password Grant flow
@@ -47811,7 +48873,7 @@ function addAttributeTokens(parameters, attributeTokens) {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -47878,7 +48940,7 @@ function mapToQueryString(parameters) {
     return queryParameterArray.join("&");
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -47926,7 +48988,7 @@ const DEFAULT_CRYPTO_IMPLEMENTATION = {
     },
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -47949,7 +49011,7 @@ const DEFAULT_TOKEN_BINDING_KEY_MANAGER = {
     },
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -48224,12 +49286,12 @@ class Logger {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /* eslint-disable header/header */
 const name$1 = "@azure/msal-common";
-const version$1 = "16.15.0";
+const version$1 = "16.18.1";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -48237,7 +49299,7 @@ const version$1 = "16.15.0";
 const cacheQuotaExceeded = "cache_quota_exceeded";
 const cacheErrorUnknown = "cache_error_unknown";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -48275,7 +49337,7 @@ function createCacheError(e) {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -48512,7 +49574,7 @@ class CacheManager {
         let additionalCacheKeyHash;
         if (credential.additionalCacheKeyComponents &&
             Object.keys(credential.additionalCacheKeyComponents).length > 0) {
-            additionalCacheKeyHash = await this.cryptoImpl.hashString(JSON.stringify(credential.additionalCacheKeyComponents));
+            additionalCacheKeyHash = await this.getCacheKeySuffix(credential.additionalCacheKeyComponents);
         }
         const accessTokenFilter = {
             clientId: credential.clientId,
@@ -48521,9 +49583,11 @@ class CacheManager {
             homeAccountId: credential.homeAccountId,
             realm: credential.realm,
             tokenType: credential.tokenType,
+            additionalCacheKeyComponents: credential.additionalCacheKeyComponents,
         };
         const tokenKeys = this.getTokenKeys();
         const currentScopes = ScopeSet.fromString(credential.target, correlationId);
+        const accessTokenKeysToRemove = [];
         tokenKeys.accessToken.forEach((key) => {
             if (!this.accessTokenKeyMatchesFilter(key, accessTokenFilter, false)) {
                 return;
@@ -48533,11 +49597,43 @@ class CacheManager {
                 this.credentialMatchesFilter(tokenEntity, accessTokenFilter, correlationId)) {
                 const tokenScopeSet = ScopeSet.fromString(tokenEntity.target, correlationId);
                 if (tokenScopeSet.intersectingScopeSets(currentScopes)) {
-                    this.removeAccessToken(key, correlationId);
+                    accessTokenKeysToRemove.push(key);
                 }
             }
         });
+        for (const key of accessTokenKeysToRemove) {
+            await this.removeAccessTokenAndTokenBindingKey(key, correlationId, credential.keyId);
+        }
         await this.setAccessTokenCredential(credential, correlationId, kmsi, additionalCacheKeyHash);
+    }
+    /** Returns the cache-key suffix for additional credential dimensions. */
+    async getCacheKeySuffix(components) {
+        return this.cryptoImpl.hashString(JSON.stringify(components));
+    }
+    /**
+     * Builds access-token dimensions from semantic request inputs.
+     * Node FMI and client claims retain precedence over the attribute-token fallback.
+     */
+    getAccessTokenCacheKeyComponents(request) {
+        const components = {};
+        if (request.fmiPath) {
+            components.fmi_path = request.fmiPath;
+        }
+        if (request.claimsFromClient &&
+            !StringUtils.isEmptyObj(request.claimsFromClient)) {
+            components.client_claims = request.claimsFromClient;
+        }
+        if (Object.keys(components).length) {
+            return components;
+        }
+        const attributeTokens = serializeAttributeTokens(request.attributeTokens);
+        return attributeTokens
+            ? { attribute_tokens: attributeTokens }
+            : undefined;
+    }
+    /** Whether a claims request requires renewal instead of a cache lookup. */
+    hasAdditionalClaims(request) {
+        return !StringUtils.isEmptyObj(request.claims);
     }
     /**
      * Retrieve account entities matching all provided tenant-agnostic filters; if no filter is set, get all account entities in the cache
@@ -48735,19 +49831,25 @@ class CacheManager {
      * @param account
      */
     removeAccount(account, correlationId) {
-        this.removeAccountContext(account, correlationId);
         const accountKeys = this.getAccountKeys();
         const keyFilter = (key) => {
             return (key.includes(account.homeAccountId) &&
                 key.includes(account.environment));
         };
+        this.getTokenKeys()
+            .idToken.filter(keyFilter)
+            .forEach((key) => {
+            this.removeIdToken(key, correlationId);
+        });
+        this.removeAccountContext(account, correlationId);
         accountKeys.filter(keyFilter).forEach((key) => {
             this.removeItem(key, correlationId);
             this.performanceClient.incrementFields({ accountsRemoved: 1 }, correlationId);
         });
     }
     /**
-     * Removes credentials associated with the provided account
+     * Removes access and refresh tokens associated with the provided account,
+     * preserving the account and its ID tokens.
      * @param account
      */
     removeAccountContext(account, correlationId) {
@@ -48756,9 +49858,6 @@ class CacheManager {
             return (key.includes(account.homeAccountId) &&
                 key.includes(account.environment));
         };
-        allTokenKeys.idToken.filter(keyFilter).forEach((key) => {
-            this.removeIdToken(key, correlationId);
-        });
         allTokenKeys.accessToken.filter(keyFilter).forEach((key) => {
             this.removeAccessToken(key, correlationId);
         });
@@ -48772,12 +49871,32 @@ class CacheManager {
      * @param correlationId
      */
     removeAccessToken(key, correlationId) {
+        const credential = this.removeAccessTokenCredential(key, correlationId);
+        if (credential) {
+            void this.removeTokenBindingKeyForCredential(credential, correlationId);
+        }
+    }
+    /**
+     * Removes an access token and waits for any unreferenced token-binding key
+     * cleanup. Internal callers that require deterministic cleanup should use
+     * this method instead of the synchronous public cache contract.
+     */
+    async removeAccessTokenAndTokenBindingKey(key, correlationId, preservedKeyId) {
+        const credential = this.removeAccessTokenCredential(key, correlationId);
+        if (credential) {
+            await this.removeTokenBindingKeyForCredential(credential, correlationId, preservedKeyId);
+        }
+    }
+    removeAccessTokenCredential(key, correlationId) {
         const credential = this.getAccessTokenCredential(key, correlationId);
         if (!credential) {
-            return;
+            return null;
         }
         this.removeItem(key, correlationId);
         this.performanceClient.incrementFields({ accessTokensRemoved: 1 }, correlationId);
+        return credential;
+    }
+    async removeTokenBindingKeyForCredential(credential, correlationId, preservedKeyId) {
         // Remove Token Binding Key from key store for token-bound access token credentials
         if (credential.credentialType.toLowerCase() ===
             CredentialType.ACCESS_TOKEN_WITH_AUTH_SCHEME.toLowerCase()) {
@@ -48787,18 +49906,27 @@ class CacheManager {
                 case AuthenticationScheme.DPOP.toLowerCase(): {
                     const accessTokenWithAuthSchemeEntity = credential;
                     const kid = accessTokenWithAuthSchemeEntity.keyId;
-                    if (kid) {
-                        void this.tokenBindingKeyManager
-                            .removeTokenBindingKey(kid, correlationId)
-                            .catch(() => {
+                    if (kid &&
+                        kid !== preservedKeyId &&
+                        !this.isTokenBindingKeyReferenced(kid, correlationId)) {
+                        try {
+                            await this.tokenBindingKeyManager.removeTokenBindingKey(kid, correlationId);
+                        }
+                        catch {
                             this.commonLogger.error("Failed to remove token binding key", correlationId);
                             this.performanceClient?.incrementFields({ removeTokenBindingKeyFailure: 1 }, correlationId);
-                        });
+                        }
                     }
                     break;
                 }
             }
         }
+    }
+    isTokenBindingKeyReferenced(keyId, correlationId) {
+        return this.getTokenKeys().accessToken.some((accessTokenKey) => {
+            const accessToken = this.getAccessTokenCredential(accessTokenKey, correlationId);
+            return accessToken?.keyId === keyId;
+        });
     }
     /**
      * Removes all app metadata objects from cache.
@@ -48938,6 +50066,7 @@ class CacheManager {
         const scopes = ScopeSet.createSearchScopes(request.scopes, correlationId);
         const authScheme = request.authenticationScheme ||
             AuthenticationScheme.BEARER;
+        const normalizedAuthScheme = authScheme.toLowerCase();
         /*
          * Distinguish between Bearer and PoP/SSH token cache types
          * Cast to lowercase to handle "bearer" from ADFS
@@ -48946,12 +50075,7 @@ class CacheManager {
                 AuthenticationScheme.BEARER.toLowerCase()
             ? CredentialType.ACCESS_TOKEN_WITH_AUTH_SCHEME
             : CredentialType.ACCESS_TOKEN;
-        const attributeTokenPartition = serializeAttributeTokens(request.attributeTokens);
-        const additionalCacheKeyComponents = attributeTokenPartition
-            ? {
-                attribute_tokens: attributeTokenPartition,
-            }
-            : undefined;
+        const additionalCacheKeyComponents = this.getAccessTokenCacheKeyComponents(request);
         const accessTokenFilter = {
             homeAccountId: account.homeAccountId,
             environment: account.environment,
@@ -48962,7 +50086,13 @@ class CacheManager {
             tokenType: authScheme,
             keyId: authScheme === AuthenticationScheme.SSH
                 ? request.sshKid
-                : undefined,
+                : normalizedAuthScheme ===
+                    AuthenticationScheme.DPOP.toLowerCase()
+                    ? request.popKid || request.dpopJkt
+                    : normalizedAuthScheme ===
+                        AuthenticationScheme.POP.toLowerCase()
+                        ? request.popKid
+                        : undefined,
             additionalCacheKeyComponents: additionalCacheKeyComponents,
         };
         const accessTokenKeys = (tokenKeys && tokenKeys.accessToken) ||
@@ -49335,6 +50465,7 @@ class CacheManager {
         }
         switch (normalizedFilterTokenType) {
             case "dpop":
+            case AuthenticationScheme.POP.toLowerCase():
             case AuthenticationScheme.SSH:
                 return this.matchKeyBoundAccessToken(entity, filter);
             default:
@@ -49462,7 +50593,7 @@ class DefaultStorageClass extends CacheManager {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -49476,7 +50607,7 @@ class DefaultStorageClass extends CacheManager {
 const PerformanceEventStatus = {
     InProgress: 1};
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -49534,7 +50665,7 @@ class StubPerformanceClient {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -49588,7 +50719,7 @@ const DEFAULT_TELEMETRY_OPTIONS$1 = {
  * @returns Configuration
  * @internal
  */
-function buildClientConfiguration({ authOptions: userAuthOptions, systemOptions: userSystemOptions, loggerOptions: userLoggerOption, storageInterface: storageImplementation, networkInterface: networkImplementation, cryptoInterface: cryptoImplementation, tokenBindingKeyManager: tokenBindingKeyManager, clientCredentials: clientCredentials, libraryInfo: libraryInfo, telemetry: telemetry, serverTelemetryManager: serverTelemetryManager, persistencePlugin: persistencePlugin, serializableCache: serializableCache, }) {
+function buildClientConfiguration({ authOptions: userAuthOptions, systemOptions: userSystemOptions, loggerOptions: userLoggerOption, storageInterface: storageImplementation, networkInterface: networkImplementation, cryptoInterface: cryptoImplementation, tokenBindingKeyManager: tokenBindingKeyManager, dpopNonceProvider: dpopNonceProvider, clientCredentials: clientCredentials, libraryInfo: libraryInfo, telemetry: telemetry, serverTelemetryManager: serverTelemetryManager, persistencePlugin: persistencePlugin, serializableCache: serializableCache, }) {
     const loggerOptions = {
         ...DEFAULT_LOGGER_IMPLEMENTATION,
         ...userLoggerOption,
@@ -49603,6 +50734,7 @@ function buildClientConfiguration({ authOptions: userAuthOptions, systemOptions:
         networkInterface: networkImplementation || DEFAULT_NETWORK_IMPLEMENTATION,
         cryptoInterface: cryptoImplementation || DEFAULT_CRYPTO_IMPLEMENTATION,
         tokenBindingKeyManager: resolvedTokenBindingKeyManager,
+        dpopNonceProvider,
         clientCredentials: clientCredentials || DEFAULT_CLIENT_CREDENTIALS,
         libraryInfo: { ...DEFAULT_LIBRARY_INFO, ...libraryInfo },
         telemetry: { ...DEFAULT_TELEMETRY_OPTIONS$1, ...telemetry },
@@ -49632,7 +50764,7 @@ function isOidcProtocolMode(config) {
     return (config.authOptions.authority.options.protocolMode === ProtocolMode.OIDC);
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -49659,7 +50791,7 @@ function isOidcProtocolMode(config) {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -49680,7 +50812,7 @@ function createJoseHeaderError(code, correlationId) {
     return new JoseHeaderError(code, correlationId);
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -49705,7 +50837,7 @@ function isPlainObject(value) {
     return Object.getPrototypeOf(value) === proto;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -49715,7 +50847,7 @@ const missingAlgError = "missing_alg_error";
 const missingJwkError = "missing_jwk_error";
 const invalidJwkError = "invalid_jwk_error";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -49781,7 +50913,7 @@ class JoseHeader {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -49882,7 +51014,25 @@ class PopTokenGenerator {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
+
+/*
+ * Copyright (c) Microsoft Corporation. All rights reserved.
+ * Licensed under the MIT License.
+ */
+/**
+ * Validates that a DPoP nonce is a non-empty string and returns the opaque
+ * value unchanged.
+ * @internal
+ */
+function validateDpopNonce(nonce, correlationId = "") {
+    if (typeof nonce !== "string" || nonce.length === 0) {
+        throw createClientConfigurationError(invalidDpopNonce, correlationId);
+    }
+    return nonce;
+}
+
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -49927,18 +51077,22 @@ function normalizeHtu(url, correlationId) {
     parsedUrl.hash = "";
     return parsedUrl.href;
 }
-function validateDpopNonce(nonce, correlationId) {
-    if (nonce !== undefined && nonce.trim().length === 0) {
-        throw createClientConfigurationError(invalidDpopNonce, correlationId);
-    }
+/**
+ * Validates and normalizes the HTTP resource context for a DPoP-bound request.
+ * @internal
+ */
+function normalizeDpopResourceRequestContext(context, correlationId = "") {
+    return {
+        htm: normalizeHtm(context.htm, correlationId),
+        htu: normalizeHtu(context.htu, correlationId),
+    };
 }
 /**
  * Builds RFC 9449 DPoP proof JWT payloads for token-endpoint and
  * resource-endpoint proof bindings.
  *
- * Not exported from any public package entry point.
- * This helper is internal-only until DPoP is wired into acquisition flows
- * in a subsequent work item.
+ * Exported from package entry points for use by MSAL Browser.
+ * This helper remains an unsupported internal API for direct consumers.
  *
  * DPoP proofs do not contain SHR fields (at, ts, m, u, p, q).
  * @internal
@@ -49966,7 +51120,6 @@ class DpopProofGenerator {
      * - jti is a fresh CSPRNG-backed unique identifier for every proof.
      */
     buildTokenProofClaims(params, correlationId = "") {
-        validateDpopNonce(params.nonce, correlationId);
         const claims = {
             jti: this.cryptoUtils.createNewGuid(),
             htm: "POST",
@@ -49974,7 +51127,7 @@ class DpopProofGenerator {
             iat: nowSeconds(),
         };
         if (params.nonce !== undefined) {
-            claims.nonce = params.nonce;
+            claims.nonce = validateDpopNonce(params.nonce, correlationId);
         }
         return claims;
     }
@@ -49992,16 +51145,16 @@ class DpopProofGenerator {
      * - jti is a fresh CSPRNG-backed unique identifier for every proof.
      */
     buildResourceProofClaims(params, correlationId = "") {
-        validateDpopNonce(params.nonce, correlationId);
+        const resourceContext = normalizeDpopResourceRequestContext(params, correlationId);
         const claims = {
             jti: this.cryptoUtils.createNewGuid(),
-            htm: normalizeHtm(params.htm, correlationId),
-            htu: normalizeHtu(params.htu, correlationId),
+            htm: resourceContext.htm,
+            htu: resourceContext.htu,
             ath: params.ath,
             iat: nowSeconds(),
         };
         if (params.nonce !== undefined) {
-            claims.nonce = params.nonce;
+            claims.nonce = validateDpopNonce(params.nonce, correlationId);
         }
         return claims;
     }
@@ -50027,7 +51180,7 @@ class DpopProofGenerator {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -50073,7 +51226,7 @@ const badToken = "bad_token";
  */
 const interruptedUser = "interrupted_user";
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50140,7 +51293,7 @@ function createInteractionRequiredAuthError(errorCode, correlationId, errorMessa
     return new InteractionRequiredAuthError(errorCode, correlationId, errorMessage);
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50159,7 +51312,42 @@ class ServerError extends AuthError {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
+
+/*
+ * Copyright (c) Microsoft Corporation. All rights reserved.
+ * Licensed under the MIT License.
+ */
+/**
+ * Appends user state with random guid, or returns random guid.
+ * @param cryptoObj
+ * @param userState
+ * @param meta
+ * @param correlationId
+ */
+function setRequestState(cryptoObj, userState, meta, correlationId) {
+    const libraryState = generateLibraryState(cryptoObj, correlationId);
+    return userState
+        ? `${libraryState}${RESOURCE_DELIM}${userState}`
+        : libraryState;
+}
+/**
+ * Generates the state value used by the common library.
+ * @param cryptoObj
+ * @param correlationId
+ * @param meta
+ */
+function generateLibraryState(cryptoObj, correlationId, meta) {
+    if (!cryptoObj) {
+        throw createClientAuthError(noCryptoObject, correlationId);
+    }
+    // Create a state object containing a unique id and the timestamp of the request creation
+    const stateObj = {
+        id: cryptoObj.createNewGuid(),
+    };
+    const stateString = JSON.stringify(stateObj);
+    return cryptoObj.base64Encode(stateString);
+}
 /**
  * Parses the state into the RequestStateObject, which contains the LibraryState info and the state passed by the user.
  * @param base64Decode
@@ -50192,18 +51380,29 @@ function parseRequestState(base64Decode, state, correlationId) {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
  */
+/*
+ * Retains the signing key for fresh proofs on deduplicated calls without
+ * exposing it on the public AuthenticationResult.
+ */
+const dpopKeyIdByAuthenticationResult = new WeakMap();
+function getDpopNonceForRequest(dpopNonceProvider, request) {
+    if (!request.resourceRequestUri || !dpopNonceProvider) {
+        return undefined;
+    }
+    return dpopNonceProvider.getDpopNonce(request.resourceRequestUri, request.correlationId);
+}
 /**
  * Class that handles response parsing.
  * @internal
  */
 class ResponseHandler {
-    constructor(clientId, cacheStorage, cryptoObj, logger, performanceClient, serializableCache, persistencePlugin, tokenBindingKeyManager = DEFAULT_TOKEN_BINDING_KEY_MANAGER) {
+    constructor(clientId, cacheStorage, cryptoObj, logger, performanceClient, serializableCache, persistencePlugin, tokenBindingKeyManager = DEFAULT_TOKEN_BINDING_KEY_MANAGER, dpopNonceProvider) {
         this.clientId = clientId;
         this.cacheStorage = cacheStorage;
         this.cryptoObj = cryptoObj;
@@ -50212,6 +51411,7 @@ class ResponseHandler {
         this.performanceClient = performanceClient;
         this.serializableCache = serializableCache;
         this.persistencePlugin = persistencePlugin;
+        this.dpopNonceProvider = dpopNonceProvider;
     }
     /**
      * Function which validates server authorization token response.
@@ -50260,7 +51460,7 @@ class ResponseHandler {
      * @param serverTokenResponse
      * @param authority
      */
-    async handleServerTokenResponse(serverTokenResponse, authority, reqTimestamp, request, apiId, authCodePayload, userAssertionHash, handlingRefreshTokenResponse, forceCacheRefreshTokenResponse, serverRequestId, additionalCacheKeyComponents) {
+    async handleServerTokenResponse(serverTokenResponse, authority, reqTimestamp, request, apiId, authCodePayload, userAssertionHash, handlingRefreshTokenResponse, forceCacheRefreshTokenResponse, serverRequestId) {
         // create an idToken object (not entity)
         let idTokenClaims;
         if (serverTokenResponse.id_token) {
@@ -50311,14 +51511,7 @@ class ResponseHandler {
             serverTokenResponse.token_type =
                 AuthenticationScheme.DPOP;
         }
-        // Compute components once for entity storage (fallback if hash not provided by client)
-        const attributeTokenPartition = serializeAttributeTokens(request.attributeTokens);
-        const cacheKeyComponents = additionalCacheKeyComponents ??
-            (attributeTokenPartition
-                ? {
-                    attribute_tokens: attributeTokenPartition,
-                }
-                : undefined);
+        const cacheKeyComponents = this.cacheStorage.getAccessTokenCacheKeyComponents(request);
         const cacheRecord = this.generateCacheRecord(serverTokenResponse, authority, reqTimestamp, request, idTokenClaims, userAssertionHash, authCodePayload, cacheKeyComponents);
         let cacheContext;
         try {
@@ -50350,6 +51543,7 @@ class ResponseHandler {
                         requestState: requestStateObj,
                         requestId: serverRequestId,
                         tokenBindingKeyManager: this.tokenBindingKeyManager,
+                        dpopNonceProvider: this.dpopNonceProvider,
                     });
                 }
             }
@@ -50369,6 +51563,7 @@ class ResponseHandler {
             serverTokenResponse,
             requestId: serverRequestId,
             tokenBindingKeyManager: this.tokenBindingKeyManager,
+            dpopNonceProvider: this.dpopNonceProvider,
         });
     }
     /**
@@ -50466,7 +51661,7 @@ class ResponseHandler {
      * @param stateString
      */
     static async generateAuthenticationResult(cryptoObj, authority, cacheRecord, fromTokenCache, request, performanceClient, options = {}) {
-        const { idTokenClaims, requestState, serverTokenResponse, requestId, tokenBindingKeyManager = DEFAULT_TOKEN_BINDING_KEY_MANAGER, } = options;
+        const { idTokenClaims, requestState, serverTokenResponse, requestId, tokenBindingKeyManager = DEFAULT_TOKEN_BINDING_KEY_MANAGER, dpopNonceProvider, } = options;
         let accessToken = "";
         let responseScopes = [];
         let expiresOn = null;
@@ -50474,8 +51669,13 @@ class ResponseHandler {
         let refreshOn;
         let familyId = "";
         let dpopProof;
+        const cachedAccessTokenType = cacheRecord.accessToken?.tokenType || "";
+        const isDpopAccessToken = cachedAccessTokenType.toLowerCase() ===
+            AuthenticationScheme.DPOP.toLowerCase();
+        const resultTokenType = isDpopAccessToken
+            ? AuthenticationScheme.DPOP
+            : cachedAccessTokenType;
         if (cacheRecord.accessToken) {
-            const accessTokenType = cacheRecord.accessToken.tokenType?.toLowerCase();
             /*
              * if the request object has `popKid` property, `signPopToken` will be set to false and
              * the token will be returned unsigned
@@ -50493,15 +51693,17 @@ class ResponseHandler {
             else {
                 accessToken = cacheRecord.accessToken.secret;
             }
-            if (accessTokenType ===
-                AuthenticationScheme.DPOP.toLowerCase()) {
+            if (isDpopAccessToken) {
                 if (!cacheRecord.accessToken.keyId) {
                     throw createClientAuthError(keyIdMissing, request.correlationId);
                 }
                 const dpopProofGenerator = new DpopProofGenerator(cryptoObj, tokenBindingKeyManager);
+                const dpopNonce = getDpopNonceForRequest(dpopNonceProvider, request);
+                performanceClient?.addFields({ dpopNonceAppliedToProof: Boolean(dpopNonce) }, request.correlationId);
                 dpopProof = await dpopProofGenerator.generateResourceProof({
                     htu: request.resourceRequestUri,
                     htm: request.resourceRequestMethod,
+                    nonce: dpopNonce,
                     accessToken: cacheRecord.accessToken.secret,
                 }, cacheRecord.accessToken.keyId, request.correlationId);
             }
@@ -50549,7 +51751,7 @@ class ResponseHandler {
             ? updateAccountTenantProfileData(getAccountInfo(cacheRecord.account), undefined, // tenantProfile optional
             idTokenClaims, cacheRecord.idToken?.secret)
             : null;
-        return {
+        const authenticationResult = {
             authority: authority.canonicalAuthority,
             uniqueId: uid,
             tenantId: tid,
@@ -50566,16 +51768,49 @@ class ResponseHandler {
             correlationId: request.correlationId,
             requestId: requestId || "",
             familyId: familyId,
-            tokenType: cacheRecord.accessToken?.tokenType?.toLowerCase() ===
-                AuthenticationScheme.DPOP.toLowerCase()
-                ? AuthenticationScheme.DPOP
-                : cacheRecord.accessToken?.tokenType || "",
+            tokenType: resultTokenType,
             state: requestState ? requestState.userRequestState : "",
             cloudGraphHostName: cacheRecord.account?.cloudGraphHostName || "",
             msGraphHost: cacheRecord.account?.msGraphHost || "",
             code: serverTokenResponse?.spa_code,
             fromPlatformBroker: false,
         };
+        if (isDpopAccessToken && cacheRecord.accessToken?.keyId) {
+            ResponseHandler.setDpopKeyId(authenticationResult, cacheRecord.accessToken.keyId);
+        }
+        return authenticationResult;
+    }
+    /**
+     * Retains an MSAL-owned DPoP key for fresh proofs on deduplicated calls.
+     * @internal
+     */
+    static setDpopKeyId(authenticationResult, keyId) {
+        dpopKeyIdByAuthenticationResult.set(authenticationResult, keyId);
+    }
+    /**
+     * Returns whether MSAL can generate another proof for this result.
+     * @internal
+     */
+    static hasDpopKeyId(authenticationResult) {
+        return dpopKeyIdByAuthenticationResult.has(authenticationResult);
+    }
+    /**
+     * Generates a fresh resource proof for a previously constructed DPoP result.
+     * @internal
+     */
+    static async generateDpopResourceProof(cryptoObj, authenticationResult, request, performanceClient, options = {}) {
+        const keyId = dpopKeyIdByAuthenticationResult.get(authenticationResult);
+        if (!keyId) {
+            throw createClientAuthError(keyIdMissing, request.correlationId);
+        }
+        const dpopNonce = getDpopNonceForRequest(options.dpopNonceProvider, request);
+        performanceClient.addFields({ dpopNonceAppliedToProof: Boolean(dpopNonce) }, request.correlationId);
+        return new DpopProofGenerator(cryptoObj, options.tokenBindingKeyManager ?? DEFAULT_TOKEN_BINDING_KEY_MANAGER).generateResourceProof({
+            htu: request.resourceRequestUri,
+            htm: request.resourceRequestMethod,
+            nonce: dpopNonce,
+            accessToken: authenticationResult.accessToken,
+        }, keyId, request.correlationId);
     }
 }
 /** @internal */
@@ -50620,7 +51855,7 @@ function buildAccountToCache(cacheStorage, authority, homeAccountId, base64Decod
     return baseAccount;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -50630,7 +51865,7 @@ const CcsCredentialType = {
     UPN: "UPN",
 };
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -50649,7 +51884,7 @@ async function getClientAssertion(clientAssertion, clientId, tokenEndpoint, fmiP
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50667,13 +51902,14 @@ function getRequestThumbprint(clientId, request, homeAccountId) {
         resourceRequestUri: request.resourceRequestUri,
         shrClaims: request.shrClaims,
         sshKid: request.sshKid,
+        popKid: request.popKid,
         embeddedClientId: request.embeddedClientId || request.extraParameters?.clientId,
         resource: request.resource,
         attributeTokens: serializeAttributeTokens(request.attributeTokens),
     };
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50763,7 +51999,7 @@ function getRetryAfterHeader(response) {
     return undefined;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50794,7 +52030,7 @@ function createNetworkError(error, httpStatus, responseHeaders, additionalError)
     return new NetworkError(error, httpStatus, responseHeaders);
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50928,7 +52164,7 @@ async function sendPostRequest(thumbprint, tokenEndpoint, options, correlationId
     return response;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -50971,14 +52207,15 @@ class AuthorizationCodeClient {
             throw createClientAuthError(requestCannotBeMade, request.correlationId);
         }
         // Check for new cloud instance
-        if (authCodePayload && authCodePayload.cloud_instance_host_name) {
+        if (this.config.authOptions.instanceAware === true &&
+            authCodePayload?.cloud_instance_host_name) {
             await invokeAsync(this.updateTokenEndpointAuthority.bind(this), UpdateTokenEndpointAuthority, this.logger, this.performanceClient, request.correlationId)(authCodePayload.cloud_instance_host_name, request.correlationId);
         }
         const reqTimestamp = nowSeconds();
         const response = await invokeAsync(this.executeTokenRequest.bind(this), AuthClientExecuteTokenRequest, this.logger, this.performanceClient, request.correlationId)(this.authority, request, this.serverTelemetryManager);
         // Retrieve requestId from response headers
         const requestId = response.headers?.[HeaderNames.X_MS_REQUEST_ID];
-        const responseHandler = new ResponseHandler(this.config.authOptions.clientId, this.cacheManager, this.cryptoUtils, this.logger, this.performanceClient, this.config.serializableCache, this.config.persistencePlugin, this.config.tokenBindingKeyManager);
+        const responseHandler = new ResponseHandler(this.config.authOptions.clientId, this.cacheManager, this.cryptoUtils, this.logger, this.performanceClient, this.config.serializableCache, this.config.persistencePlugin, this.config.tokenBindingKeyManager, this.config.dpopNonceProvider);
         // Validate response. This function throws a server error if an error is returned by the server.
         responseHandler.validateTokenResponse(response.body, request.correlationId);
         return invokeAsync(responseHandler.handleServerTokenResponse.bind(responseHandler), HandleServerTokenResponse, this.logger, this.performanceClient, request.correlationId)(response.body, this.authority, reqTimestamp, request, apiId, authCodePayload, undefined, undefined, undefined, requestId);
@@ -51188,14 +52425,220 @@ class AuthorizationCodeClient {
      * @param cloudInstanceHostName - cloud instance host name from authorization code payload
      * @param correlationId - request correlation id
      */
+    isValidBareHostName(hostName) {
+        if (!hostName ||
+            hostName.length > 253 ||
+            /[\s/\\?#@:%]/.test(hostName) ||
+            hostName.startsWith(".") ||
+            hostName.endsWith(".")) {
+            return false;
+        }
+        const labels = hostName.split(".");
+        if (labels.length === 0) {
+            return false;
+        }
+        const labelRegex = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+        for (const label of labels) {
+            if (!labelRegex.test(label)) {
+                return false;
+            }
+        }
+        if (/^\d+$/.test(labels[labels.length - 1])) {
+            return false;
+        }
+        return true;
+    }
+    parseKnownAuthorityHost(authority) {
+        const trimmed = authority.trim();
+        if (!trimmed) {
+            return null;
+        }
+        try {
+            const parsed = new URL(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
+            if (parsed.protocol !== "https:" ||
+                (parsed.port !== "" && parsed.port !== "443") ||
+                parsed.username !== "" ||
+                parsed.password !== "") {
+                return null;
+            }
+            const host = parsed.hostname.toLowerCase();
+            return this.isValidBareHostName(host) ? host : null;
+        }
+        catch {
+            return null;
+        }
+    }
+    buildTrustedCloudHosts() {
+        const trustedHosts = new Map(AuthorizationCodeClient.BUILTIN_TRUSTED_CLOUD_HOSTS);
+        const rawCloudDiscoveryMetadata = this.authority?.options?.cloudDiscoveryMetadata;
+        if (rawCloudDiscoveryMetadata) {
+            try {
+                const parsed = JSON.parse(rawCloudDiscoveryMetadata);
+                if (Array.isArray(parsed?.metadata)) {
+                    for (const entry of parsed.metadata) {
+                        if (typeof entry?.preferred_network !== "string" ||
+                            !this.isValidBareHostName(entry.preferred_network)) {
+                            continue;
+                        }
+                        const preferredNetwork = entry.preferred_network.toLowerCase();
+                        trustedHosts.set(preferredNetwork, preferredNetwork);
+                        if (Array.isArray(entry.aliases)) {
+                            for (const alias of entry.aliases) {
+                                if (typeof alias === "string" &&
+                                    this.isValidBareHostName(alias)) {
+                                    trustedHosts.set(alias.toLowerCase(), preferredNetwork);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch {
+                // Ignore malformed cloudDiscoveryMetadata; fail closed via remaining trusted sources.
+            }
+        }
+        let initialAuthorityCloud = null;
+        const rawInitialAuthority = typeof this.authority?.canonicalAuthority === "string"
+            ? this.authority.canonicalAuthority
+            : typeof this.authority?.hostnameAndPort === "string"
+                ? this.authority.hostnameAndPort
+                : "";
+        if (rawInitialAuthority) {
+            const initialHost = this.parseKnownAuthorityHost(rawInitialAuthority);
+            if (initialHost) {
+                if (!trustedHosts.has(initialHost)) {
+                    trustedHosts.set(initialHost, initialHost);
+                }
+                initialAuthorityCloud =
+                    trustedHosts.get(initialHost) ?? initialHost;
+            }
+        }
+        const knownAuthorities = this.authority?.options?.knownAuthorities;
+        if (Array.isArray(knownAuthorities)) {
+            for (const knownAuthority of knownAuthorities) {
+                if (typeof knownAuthority !== "string") {
+                    continue;
+                }
+                const knownHost = this.parseKnownAuthorityHost(knownAuthority);
+                if (knownHost && !trustedHosts.has(knownHost)) {
+                    const mappedCloud = this.resolveTrustedCloud(knownHost, trustedHosts, initialAuthorityCloud) ?? knownHost;
+                    trustedHosts.set(knownHost, mappedCloud);
+                }
+            }
+        }
+        return { trustedHosts, initialAuthorityCloud };
+    }
+    createStagingCacheManager() {
+        const baseCacheManager = this.cacheManager;
+        let committed = false;
+        const stagedWrites = [];
+        const cacheManager = Object.assign(Object.create(baseCacheManager), {
+            getAuthorityMetadataByAlias(host, correlationId) {
+                const existing = baseCacheManager.getAuthorityMetadataByAlias(host, correlationId);
+                if (!existing || committed) {
+                    return existing;
+                }
+                return {
+                    ...existing,
+                    aliases: Array.isArray(existing.aliases)
+                        ? [...existing.aliases]
+                        : [],
+                };
+            },
+            generateAuthorityMetadataCacheKey(authority) {
+                return baseCacheManager.generateAuthorityMetadataCacheKey(authority);
+            },
+            setAuthorityMetadata(key, entity, correlationId) {
+                if (committed) {
+                    baseCacheManager.setAuthorityMetadata(key, entity, correlationId);
+                    return;
+                }
+                stagedWrites.push({ key, entity, correlationId });
+            },
+        });
+        return {
+            cacheManager,
+            commit: () => {
+                committed = true;
+                for (const write of stagedWrites) {
+                    baseCacheManager.setAuthorityMetadata(write.key, write.entity, write.correlationId);
+                }
+                stagedWrites.length = 0;
+            },
+        };
+    }
+    resolveTrustedCloud(host, trustedHosts, initialAuthorityCloud) {
+        const mapped = trustedHosts.get(host);
+        if (mapped) {
+            return mapped;
+        }
+        if (initialAuthorityCloud &&
+            typeof this.authority?.discoveryComplete === "function" &&
+            this.authority.discoveryComplete() &&
+            typeof this.authority?.isAlias === "function" &&
+            this.authority.isAlias(host)) {
+            return initialAuthorityCloud;
+        }
+        return undefined;
+    }
     async updateTokenEndpointAuthority(cloudInstanceHostName, correlationId) {
-        const cloudInstanceAuthorityUri = `https://${cloudInstanceHostName}/${this.authority.tenant}/`;
-        const cloudInstanceAuthority = await createDiscoveredInstance(cloudInstanceAuthorityUri, this.networkClient, this.cacheManager, this.authority.options, this.logger, correlationId, this.performanceClient);
+        if (!this.isValidBareHostName(cloudInstanceHostName) ||
+            typeof URL !== "function") {
+            throw createClientAuthError(endpointResolutionError, correlationId);
+        }
+        const normalizedHostName = cloudInstanceHostName.toLowerCase();
+        const { trustedHosts, initialAuthorityCloud } = this.buildTrustedCloudHosts();
+        const expectedCloud = this.resolveTrustedCloud(normalizedHostName, trustedHosts, initialAuthorityCloud);
+        if (!expectedCloud) {
+            throw createClientAuthError(endpointResolutionError, correlationId);
+        }
+        const cloudInstanceAuthorityUri = `https://${normalizedHostName}/${this.authority.tenant}/`;
+        let parsedHostName;
+        try {
+            parsedHostName = new URL(cloudInstanceAuthorityUri).hostname.toLowerCase();
+        }
+        catch {
+            throw createClientAuthError(endpointResolutionError, correlationId);
+        }
+        if (parsedHostName !== normalizedHostName) {
+            throw createClientAuthError(endpointResolutionError, correlationId);
+        }
+        const stagingCache = this.createStagingCacheManager();
+        const cloudInstanceAuthority = await createDiscoveredInstance(cloudInstanceAuthorityUri, this.networkClient, stagingCache.cacheManager, this.authority.options, this.logger, correlationId, this.performanceClient);
+        let resolvedTokenEndpointUrl;
+        try {
+            resolvedTokenEndpointUrl = new URL(cloudInstanceAuthority.tokenEndpoint);
+        }
+        catch {
+            throw createClientAuthError(endpointResolutionError, correlationId);
+        }
+        const resolvedTokenHost = resolvedTokenEndpointUrl.hostname.toLowerCase();
+        const resolvedCloud = this.resolveTrustedCloud(resolvedTokenHost, trustedHosts, initialAuthorityCloud);
+        if (resolvedTokenEndpointUrl.protocol !== "https:" ||
+            (resolvedTokenEndpointUrl.port !== "" &&
+                resolvedTokenEndpointUrl.port !== "443") ||
+            resolvedTokenEndpointUrl.username !== "" ||
+            resolvedTokenEndpointUrl.password !== "" ||
+            !resolvedCloud ||
+            resolvedCloud !== expectedCloud) {
+            throw createClientAuthError(endpointResolutionError, correlationId);
+        }
+        stagingCache.commit();
         this.authority = cloudInstanceAuthority;
     }
 }
+AuthorizationCodeClient.BUILTIN_TRUSTED_CLOUD_HOSTS = new Map(InstanceDiscoveryMetadata.metadata.flatMap((entry) => {
+    const preferredNetwork = entry.preferred_network.toLowerCase();
+    const entries = [
+        [preferredNetwork, preferredNetwork],
+    ];
+    for (const alias of entry.aliases) {
+        entries.push([alias.toLowerCase(), preferredNetwork]);
+    }
+    return entries;
+}));
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -51315,7 +52758,7 @@ function getStandardAuthorizeRequestParameters(authOptions, request, logger, per
     if (request.embeddedClientId) {
         addBrokerParameters(parameters, authOptions.clientId, authOptions.redirectUri);
     }
-    addClaims(parameters, request.correlationId, request.claims, authOptions.clientCapabilities, request.skipBrokerClaims);
+    addClaims(parameters, request.correlationId, request.claims, authOptions.clientCapabilities, request.skipBrokerClaims, undefined, request);
     // If extraQueryParameters includes instance_aware its value will be added when extraQueryParameters are added
     if (authOptions.instanceAware &&
         (!request.extraQueryParameters ||
@@ -51349,7 +52792,7 @@ function extractLoginHint(account) {
     return account.loginHint || account.idTokenClaims?.login_hint || null;
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -51384,7 +52827,7 @@ class RefreshTokenClient {
         const response = await invokeAsync(this.executeTokenRequest.bind(this), RefreshTokenClientExecuteTokenRequest, this.logger, this.performanceClient, request.correlationId)(request, this.authority);
         // Retrieve requestId from response headers
         const requestId = response.headers?.[HeaderNames.X_MS_REQUEST_ID];
-        const responseHandler = new ResponseHandler(this.config.authOptions.clientId, this.cacheManager, this.cryptoUtils, this.logger, this.performanceClient, this.config.serializableCache, this.config.persistencePlugin, this.config.tokenBindingKeyManager);
+        const responseHandler = new ResponseHandler(this.config.authOptions.clientId, this.cacheManager, this.cryptoUtils, this.logger, this.performanceClient, this.config.serializableCache, this.config.persistencePlugin, this.config.tokenBindingKeyManager, this.config.dpopNonceProvider);
         responseHandler.validateTokenResponse(response.body, request.correlationId);
         return invokeAsync(responseHandler.handleServerTokenResponse.bind(responseHandler), HandleServerTokenResponse, this.logger, this.performanceClient, request.correlationId)(response.body, this.authority, reqTimestamp, request, apiId, undefined, undefined, true, request.forceCache, requestId);
     }
@@ -51584,7 +53027,7 @@ class RefreshTokenClient {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -51850,7 +53293,7 @@ class ServerTelemetryManager {
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -51882,8 +53325,12 @@ class SilentFlowClient {
      */
     async acquireCachedToken(request) {
         let lastCacheOutcome = CacheOutcome.NOT_APPLICABLE;
-        if (request.forceRefresh || !StringUtils.isEmptyObj(request.claims)) {
-            // Must refresh due to present force_refresh flag.
+        if (request.forceRefresh ||
+            this.cacheManager.hasAdditionalClaims(request) ||
+            // Preserve broker renewal for nonempty claims, including ID-token claims.
+            (request.embeddedClientId &&
+                !StringUtils.isEmptyObj(request.claims))) {
+            // Must refresh when forced or when claims require a new token.
             this.setCacheOutcome(CacheOutcome.FORCE_REFRESH_OR_CLAIMS, request.correlationId);
             throw createClientAuthError(tokenRefreshRequired, request.correlationId);
         }
@@ -51973,11 +53420,12 @@ class SilentFlowClient {
         return ResponseHandler.generateAuthenticationResult(this.cryptoUtils, this.authority, cacheRecord, true, request, this.performanceClient, {
             idTokenClaims,
             tokenBindingKeyManager: this.config.tokenBindingKeyManager,
+            dpopNonceProvider: this.config.dpopNonceProvider,
         });
     }
 }
 
-/*! @azure/msal-common v16.15.0 2026-10-27 */
+/*! @azure/msal-common v16.18.1 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52010,7 +53458,7 @@ function containsResourceParam(params) {
     return Object.prototype.hasOwnProperty.call(params, "resource");
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52185,7 +53633,7 @@ class Deserializer {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52334,7 +53782,7 @@ const LOOPBACK_SERVER_CONSTANTS = {
 };
 const AZURE_ARC_SECRET_FILE_MAX_SIZE_BYTES = 4096; // 4 KB
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52501,7 +53949,7 @@ function getFetchHeaders(options) {
     return headers;
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52529,7 +53977,7 @@ const MsiEnvironmentVariableUrlMalformedErrorCodes = {
     [ManagedIdentityEnvironmentVariableNames.MSI_ENDPOINT]: "msi_endpoint_url_malformed",
 };
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52574,7 +54022,7 @@ function createManagedIdentityError(errorCode, correlationId) {
     return new ManagedIdentityError(errorCode, correlationId);
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52625,7 +54073,7 @@ class ManagedIdentityId {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52753,7 +54201,7 @@ class NodeAuthError extends AuthError {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52854,7 +54302,7 @@ function buildManagedIdentityConfiguration({ clientCapabilities, managedIdentity
     };
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52878,7 +54326,7 @@ class GuidGenerator {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52925,7 +54373,7 @@ class EncodingUtils {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52941,7 +54389,7 @@ class HashUtils {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -52995,7 +54443,7 @@ class PkceGenerator {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -53089,7 +54537,7 @@ class CryptoProvider {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -53165,7 +54613,7 @@ function generateAccountKey(account) {
     return accountKey.join(CACHE.KEY_SEPARATOR).toLowerCase();
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -53592,7 +55040,7 @@ class NodeStorage extends CacheManager {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -54321,6 +55769,7 @@ function requireJwa () {
 	var MSG_INVALID_SIGNER_KEY = 'key must be a string, a buffer or an object';
 
 	var supportsKeyObjects = typeof crypto$1.createPublicKey === 'function';
+	var supportsOneShotSign = typeof crypto$1.sign === 'function';
 	if (supportsKeyObjects) {
 	  MSG_INVALID_VERIFIER_KEY += ' or a KeyObject';
 	  MSG_INVALID_SECRET += 'or a KeyObject';
@@ -54489,16 +55938,30 @@ function requireJwa () {
 	  }
 	}
 
+	// A plain { key, ... } object. Buffers, KeyObjects and CryptoKeys have no
+	// `key` property and are passed as the key itself.
+	function isKeyOptions(key) {
+	  return typeof key === 'object' && key !== null && 'key' in key;
+	}
+
 	function createPSSKeySigner(bits) {
 	  return function sign(thing, privateKey) {
 	    checkIsPrivateKey(privateKey);
 	    thing = normalizeInput(thing);
-	    var signer = crypto$1.createSign('RSA-SHA' + bits);
-	    var sig = (signer.update(thing), signer.sign({
-	      key: privateKey,
-	      padding: crypto$1.constants.RSA_PKCS1_PSS_PADDING,
-	      saltLength: crypto$1.constants.RSA_PSS_SALTLEN_DIGEST
-	    }, 'base64'));
+	    // A { key, passphrase } object is spread into the options, as crypto
+	    // does not accept it nested under `key`.
+	    var options = isKeyOptions(privateKey) ? Object.assign({}, privateKey) : { key: privateKey };
+	    options.padding = crypto$1.constants.RSA_PKCS1_PSS_PADDING;
+	    options.saltLength = crypto$1.constants.RSA_PSS_SALTLEN_DIGEST;
+	    var sig;
+	    if (supportsOneShotSign) {
+	      // One-shot signing: the OpenSSL FIPS provider rejects PSS through
+	      // createSign().sign(), which signs a precomputed digest.
+	      sig = crypto$1.sign('sha' + bits, Buffer.from(thing), options).toString('base64');
+	    } else {
+	      var signer = crypto$1.createSign('RSA-SHA' + bits);
+	      sig = (signer.update(thing), signer.sign(options, 'base64'));
+	    }
 	    return fromBase64(sig);
 	  }
 	}
@@ -60692,7 +62155,7 @@ function requireJsonwebtoken () {
 var jsonwebtokenExports = requireJsonwebtoken();
 var jwt = /*@__PURE__*/getDefaultExportFromCjs(jsonwebtokenExports);
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -60708,7 +62171,7 @@ const deviceCodePollingCancelled = "device_code_polling_cancelled";
 const deviceCodeExpired = "device_code_expired";
 const deviceCodeUnknownError = "device_code_unknown_error";
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -60854,12 +62317,12 @@ class ClientAssertion {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 /* eslint-disable header/header */
 const name = "@azure/msal-node";
-const version = "7.1.2";
+const version = "7.2.5";
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -60922,7 +62385,7 @@ class BaseClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -61022,7 +62485,7 @@ class UsernamePasswordClient extends BaseClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -61059,7 +62522,7 @@ function getAuthCodeRequestUrl(config, authority, request, logger) {
     return getAuthorizeUrl(authority, parameters);
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -61180,7 +62643,7 @@ function applyCallerCorrelationIdToResult(activeRequest, correlationId) {
     }));
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -61233,23 +62696,19 @@ class ClientApplication {
      */
     async acquireTokenByCode(request, authCodePayLoad) {
         this.logger.info("acquireTokenByCode called", request.correlationId || "");
-        let validatedAuthCodePayload = authCodePayLoad;
-        if (request.state && validatedAuthCodePayload) {
+        // Only returned state is trusted for comparison; request values own code and nonce.
+        const validatedAuthCodePayload = {
+            code: request.code,
+            nonce: request.nonce,
+        };
+        if (authCodePayLoad) {
+            validatedAuthCodePayload.state = authCodePayLoad.state;
+        }
+        if (request.state && authCodePayLoad) {
             this.logger.info("acquireTokenByCode - validating state", request.correlationId || "");
             this.validateState(request.state, validatedAuthCodePayload.state || "", request.correlationId || "");
-            validatedAuthCodePayload = {
-                ...validatedAuthCodePayload,
-                state: "",
-            };
+            validatedAuthCodePayload.state = "";
         }
-        const expectedNonce = request.nonce !== undefined
-            ? request.nonce
-            : validatedAuthCodePayload?.nonce;
-        validatedAuthCodePayload = {
-            ...validatedAuthCodePayload,
-            code: request.code,
-            nonce: expectedNonce,
-        };
         const validRequest = {
             ...request,
             ...(await this.initializeBaseRequest(request)),
@@ -61567,7 +63026,7 @@ class ClientApplication {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -61579,13 +63038,17 @@ class LoopbackClient {
     }
     /**
      * Spins up a loopback server which returns the server response when the localhost redirectUri is hit
+     * @param expectedState - State sent in the authorization request
      * @param successTemplate
      * @param errorTemplate
      * @returns
      */
-    async listenForAuthCode(successTemplate, errorTemplate) {
+    async listenForAuthCode(expectedState, successTemplate, errorTemplate) {
         if (this.server) {
             throw NodeAuthError.createLoopbackServerAlreadyExistsError();
+        }
+        if (!expectedState) {
+            throw NodeAuthError.createStateNotFoundError("");
         }
         return new Promise((resolve, reject) => {
             this.server = http.createServer((req, res) => {
@@ -61607,7 +63070,7 @@ class LoopbackClient {
                 }
                 else if (url === FORWARD_SLASH) {
                     if (method === "POST") {
-                        this.handlePostRequest(req, res, resolve, successTemplate, errorTemplate);
+                        this.handlePostRequest(req, res, resolve, expectedState, successTemplate, errorTemplate);
                         return;
                     }
                     // GET to root — return success page (after redirect)
@@ -61627,6 +63090,11 @@ class LoopbackClient {
                         // Ignore requests without OAuth params (e.g., /favicon.ico).
                         res.writeHead(200);
                         res.end();
+                        return;
+                    }
+                    if (!this.isExpectedState(parsedUrl.searchParams, expectedState)) {
+                        res.writeHead(400);
+                        res.end("Invalid authorization response state.");
                         return;
                     }
                     res.writeHead(400);
@@ -61661,7 +63129,7 @@ class LoopbackClient {
     /**
      * Handles POST requests for form_post response mode
      */
-    handlePostRequest(req, res, resolve, successTemplate, errorTemplate) {
+    handlePostRequest(req, res, resolve, expectedState, successTemplate, errorTemplate) {
         const contentType = req.headers["content-type"]?.split(";")[0]?.trim();
         if (contentType !== "application/x-www-form-urlencoded") {
             res.writeHead(415);
@@ -61686,6 +63154,12 @@ class LoopbackClient {
                 res.end();
                 return;
             }
+            // Unrelated callbacks must not settle or cancel the pending sign-in.
+            if (!this.isExpectedState(new URLSearchParams(body), expectedState)) {
+                res.writeHead(400);
+                res.end("Invalid authorization response state.");
+                return;
+            }
             if (authCodeResponse.error) {
                 res.writeHead(200);
                 res.end(errorTemplate || `Error occurred: ${authCodeResponse.error}`);
@@ -61697,6 +63171,13 @@ class LoopbackClient {
             }
             resolve(authCodeResponse);
         });
+    }
+    /**
+     * Requires exactly one state value matching the pending authorization request.
+     */
+    isExpectedState(parameters, expectedState) {
+        const states = parameters.getAll("state");
+        return states.length === 1 && states[0] === expectedState;
     }
     /**
      * Get the port that the loopback server is running on
@@ -61733,7 +63214,7 @@ class LoopbackClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -61948,7 +63429,7 @@ class DeviceCodeClient extends BaseClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -62062,11 +63543,14 @@ class PublicClientApplication extends ClientApplication {
             responseMode !== ResponseMode.FORM_POST) {
             throw createClientConfigurationError(invalidResponseMode, correlationId);
         }
+        const state = setRequestState(this.cryptoProvider, remainingProperties.state
+            ? this.cryptoProvider.base64Encode(remainingProperties.state)
+            : remainingProperties.state, undefined, correlationId);
         let authCodeResponse = {};
         let authCodeListenerError = null;
         try {
             const authCodeListener = loopbackClient
-                .listenForAuthCode(successTemplate, errorTemplate)
+                .listenForAuthCode(state, successTemplate, errorTemplate)
                 .then((response) => {
                 authCodeResponse = response;
             })
@@ -62084,6 +63568,7 @@ class PublicClientApplication extends ClientApplication {
                 responseMode: ResponseMode.FORM_POST,
                 codeChallenge: challenge,
                 codeChallengeMethod: CodeChallengeMethodValues.S256,
+                state,
             };
             const authCodeUrl = await this.getAuthCodeUrl(validRequest);
             await openBrowser(authCodeUrl);
@@ -62091,6 +63576,7 @@ class PublicClientApplication extends ClientApplication {
             if (authCodeListenerError) {
                 throw authCodeListenerError;
             }
+            this.validateState(state, authCodeResponse.state || "", correlationId);
             if (authCodeResponse.error) {
                 throw new ServerError(authCodeResponse.error, correlationId, authCodeResponse.error_description, authCodeResponse.suberror);
             }
@@ -62103,6 +63589,7 @@ class PublicClientApplication extends ClientApplication {
                 codeVerifier: verifier,
                 clientInfo: clientInfo || "",
                 ...validRequest,
+                state: remainingProperties.state,
             };
             return await this.acquireTokenByCode(tokenRequest); // Await this so the server doesn't close prematurely
         }
@@ -62235,7 +63722,7 @@ class PublicClientApplication extends ClientApplication {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -62255,33 +63742,10 @@ class ClientCredentialClient extends BaseClient {
      * @param request - CommonClientCredentialRequest provided by the developer
      */
     async acquireToken(request) {
-        // Build additional cache key components for cache isolation
-        let additionalCacheKeyComponents;
-        if (request.fmiPath) {
-            additionalCacheKeyComponents = {
-                ...additionalCacheKeyComponents,
-                fmi_path: request.fmiPath,
-            };
-        }
-        /*
-         * Client-originated claims participate in the cache key (unlike server-issued `claims`,
-         * which bypasses the cache). Identical claims values are served from cache; different
-         * values produce separate cache entries. Gate on `!isEmptyObj` (not just `trim()`) so an
-         * empty/whitespace or empty-object (`{}`) value - which contributes nothing to the request
-         * body - does not fragment the cache from an omitted `claimsFromClient`.
-         */
-        if (request.claimsFromClient &&
-            !StringUtils.isEmptyObj(request.claimsFromClient)) {
-            additionalCacheKeyComponents = {
-                ...additionalCacheKeyComponents,
-                client_claims: request.claimsFromClient,
-            };
-        }
         if (request.skipCache || !StringUtils.isEmptyObj(request.claims)) {
-            return this.executeTokenRequest(request, this.authority, 
-            /* refreshAccessToken */ undefined, additionalCacheKeyComponents);
+            return this.executeTokenRequest(request, this.authority);
         }
-        const [cachedAuthenticationResult, lastCacheOutcome] = await this.getCachedAuthenticationResult(request, this.config, this.cryptoUtils, this.authority, this.cacheManager, this.serverTelemetryManager, additionalCacheKeyComponents);
+        const [cachedAuthenticationResult, lastCacheOutcome] = await this.getCachedAuthenticationResult(request, this.config, this.cryptoUtils, this.authority, this.cacheManager, this.serverTelemetryManager);
         if (cachedAuthenticationResult) {
             // if the token is not expired but must be refreshed; get a new one in the background
             if (lastCacheOutcome ===
@@ -62289,20 +63753,19 @@ class ClientCredentialClient extends BaseClient {
                 this.logger.info("ClientCredentialClient:getCachedAuthenticationResult - Cached access token's refreshOn property has been exceeded'. It's not expired, but must be refreshed.", request.correlationId);
                 // refresh the access token in the background
                 const refreshAccessToken = true;
-                await this.executeTokenRequest(request, this.authority, refreshAccessToken, additionalCacheKeyComponents);
+                await this.executeTokenRequest(request, this.authority, refreshAccessToken);
             }
             // return the cached token
             return cachedAuthenticationResult;
         }
         else {
-            return this.executeTokenRequest(request, this.authority, 
-            /* refreshAccessToken */ undefined, additionalCacheKeyComponents);
+            return this.executeTokenRequest(request, this.authority);
         }
     }
     /**
      * looks up cache if the tokens are cached already
      */
-    async getCachedAuthenticationResult(request, config, cryptoUtils, authority, cacheManager, serverTelemetryManager, additionalCacheKeyComponents) {
+    async getCachedAuthenticationResult(request, config, cryptoUtils, authority, cacheManager, serverTelemetryManager) {
         const clientConfiguration = config;
         const managedIdentityConfiguration = config;
         let lastCacheOutcome = CacheOutcome.NOT_APPLICABLE;
@@ -62314,7 +63777,7 @@ class ClientCredentialClient extends BaseClient {
             await clientConfiguration.persistencePlugin.beforeCacheAccess(cacheContext);
         }
         const cachedAccessToken = this.readAccessTokenFromCache(authority, managedIdentityConfiguration.managedIdentityId?.id ||
-            clientConfiguration.authOptions.clientId, new ScopeSet(request.scopes || [], request.correlationId), cacheManager, request.correlationId, additionalCacheKeyComponents);
+            clientConfiguration.authOptions.clientId, new ScopeSet(request.scopes || [], request.correlationId), cacheManager, request);
         if (clientConfiguration.serializableCache &&
             clientConfiguration.persistencePlugin &&
             cacheContext) {
@@ -62353,7 +63816,8 @@ class ClientCredentialClient extends BaseClient {
     /**
      * Reads access token from the cache
      */
-    readAccessTokenFromCache(authority, id, scopeSet, cacheManager, correlationId, additionalCacheKeyComponents) {
+    readAccessTokenFromCache(authority, id, scopeSet, cacheManager, request) {
+        const correlationId = request.correlationId;
         const accessTokenFilter = {
             homeAccountId: "",
             environment: authority.canonicalAuthorityUrlComponents.HostNameAndPort,
@@ -62361,7 +63825,7 @@ class ClientCredentialClient extends BaseClient {
             clientId: id,
             realm: authority.tenant,
             target: ScopeSet.createSearchScopes(scopeSet.asArray(), correlationId),
-            additionalCacheKeyComponents: additionalCacheKeyComponents,
+            additionalCacheKeyComponents: cacheManager.getAccessTokenCacheKeyComponents(request),
         };
         const accessTokens = cacheManager.getAccessTokensByFilter(accessTokenFilter, correlationId);
         if (accessTokens.length < 1) {
@@ -62377,7 +63841,7 @@ class ClientCredentialClient extends BaseClient {
      * @param request - CommonClientCredentialRequest provided by the developer
      * @param authority - authority object
      */
-    async executeTokenRequest(request, authority, refreshAccessToken, additionalCacheKeyComponents) {
+    async executeTokenRequest(request, authority, refreshAccessToken) {
         let serverTokenResponse;
         let reqTimestamp;
         if (this.appTokenProvider) {
@@ -62421,12 +63885,7 @@ class ClientCredentialClient extends BaseClient {
         }
         const responseHandler = new ResponseHandler(this.config.authOptions.clientId, this.cacheManager, this.cryptoUtils, this.logger, this.performanceClient, this.config.serializableCache, this.config.persistencePlugin, this.config.tokenBindingKeyManager);
         responseHandler.validateTokenResponse(serverTokenResponse, request.correlationId, refreshAccessToken);
-        const tokenResponse = await responseHandler.handleServerTokenResponse(serverTokenResponse, this.authority, reqTimestamp, request, ApiId.acquireTokenByClientCredential, undefined, // authCodePayload
-        undefined, // userAssertionHash
-        undefined, // handlingRefreshTokenResponse
-        undefined, // forceCacheRefreshTokenResponse
-        undefined, // serverRequestId
-        additionalCacheKeyComponents);
+        const tokenResponse = await responseHandler.handleServerTokenResponse(serverTokenResponse, this.authority, reqTimestamp, request, ApiId.acquireTokenByClientCredential);
         return tokenResponse;
     }
     /**
@@ -62475,7 +63934,7 @@ class ClientCredentialClient extends BaseClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -62497,29 +63956,15 @@ class OnBehalfOfClient extends BaseClient {
         this.scopeSet = new ScopeSet(request.scopes || [], request.correlationId);
         // generate the user_assertion_hash for OBOAssertion
         this.userAssertionHash = await this.cryptoUtils.hashString(request.oboAssertion);
-        /*
-         * Client-originated claims participate in the cache key (unlike server-issued `claims`,
-         * which bypasses the cache). Identical claims values are served from cache; different
-         * values produce separate cache entries. Gate on `!isEmptyObj` (not just `trim()`) so an
-         * empty/whitespace or empty-object (`{}`) value - which contributes nothing to the request
-         * body - does not fragment the cache from an omitted `claimsFromClient`.
-         */
-        let additionalCacheKeyComponents;
-        if (request.claimsFromClient &&
-            !StringUtils.isEmptyObj(request.claimsFromClient)) {
-            additionalCacheKeyComponents = {
-                client_claims: request.claimsFromClient,
-            };
-        }
         if (request.skipCache || !StringUtils.isEmptyObj(request.claims)) {
-            return this.executeTokenRequest(request, this.authority, this.userAssertionHash, additionalCacheKeyComponents);
+            return this.executeTokenRequest(request, this.authority, this.userAssertionHash);
         }
         try {
-            return await this.getCachedAuthenticationResult(request, additionalCacheKeyComponents);
+            return await this.getCachedAuthenticationResult(request);
         }
         catch (e) {
             // Any failure falls back to interactive request, once we implement distributed cache, we plan to handle `createRefreshRequiredError` to refresh using the RT
-            return await this.executeTokenRequest(request, this.authority, this.userAssertionHash, additionalCacheKeyComponents);
+            return await this.executeTokenRequest(request, this.authority, this.userAssertionHash);
         }
     }
     /**
@@ -62530,9 +63975,9 @@ class OnBehalfOfClient extends BaseClient {
      * This is to prevent security issues when the assertion changes over time, however, longlived RT helps retaining the session
      * @param request - developer provided CommonOnBehalfOfRequest
      */
-    async getCachedAuthenticationResult(request, additionalCacheKeyComponents) {
+    async getCachedAuthenticationResult(request) {
         // look in the cache for the access_token which matches the incoming_assertion
-        const cachedAccessToken = this.readAccessTokenFromCacheForOBO(this.config.authOptions.clientId, request, additionalCacheKeyComponents);
+        const cachedAccessToken = this.readAccessTokenFromCacheForOBO(this.config.authOptions.clientId, request);
         if (!cachedAccessToken) {
             // Must refresh due to non-existent access_token.
             this.serverTelemetryManager?.setCacheOutcome(CacheOutcome.NO_CACHED_ACCESS_TOKEN);
@@ -62601,7 +64046,7 @@ class OnBehalfOfClient extends BaseClient {
      * @param clientId - client id
      * @param request - developer provided CommonOnBehalfOfRequest
      */
-    readAccessTokenFromCacheForOBO(clientId, request, additionalCacheKeyComponents) {
+    readAccessTokenFromCacheForOBO(clientId, request) {
         const authScheme = request.authenticationScheme ||
             AuthenticationScheme.BEARER;
         /*
@@ -62619,7 +64064,7 @@ class OnBehalfOfClient extends BaseClient {
             tokenType: authScheme,
             keyId: request.sshKid,
             userAssertionHash: this.userAssertionHash,
-            additionalCacheKeyComponents: additionalCacheKeyComponents,
+            additionalCacheKeyComponents: this.cacheManager.getAccessTokenCacheKeyComponents(request),
         };
         const accessTokens = this.cacheManager.getAccessTokensByFilter(accessTokenFilter, request.correlationId);
         const numAccessTokens = accessTokens.length;
@@ -62636,7 +64081,7 @@ class OnBehalfOfClient extends BaseClient {
      * @param request - developer provided CommonOnBehalfOfRequest
      * @param authority - authority object
      */
-    async executeTokenRequest(request, authority, userAssertionHash, additionalCacheKeyComponents) {
+    async executeTokenRequest(request, authority, userAssertionHash) {
         const queryParametersString = this.createTokenQueryParameters(request);
         const endpoint = UrlString.appendQueryString(authority.tokenEndpoint, queryParametersString);
         const requestBody = await this.createTokenRequestBody(request);
@@ -62657,11 +64102,7 @@ class OnBehalfOfClient extends BaseClient {
         const responseHandler = new ResponseHandler(this.config.authOptions.clientId, this.cacheManager, this.cryptoUtils, this.logger, this.performanceClient, this.config.serializableCache, this.config.persistencePlugin, this.config.tokenBindingKeyManager);
         responseHandler.validateTokenResponse(response.body, request.correlationId);
         const tokenResponse = await responseHandler.handleServerTokenResponse(response.body, this.authority, reqTimestamp, request, ApiId.acquireTokenByOBO, undefined, // authCodePayload
-        userAssertionHash, // userAssertionHash
-        undefined, // handlingRefreshTokenResponse
-        undefined, // forceCacheRefreshTokenResponse
-        undefined, // serverRequestId
-        additionalCacheKeyComponents);
+        userAssertionHash);
         return tokenResponse;
     }
     /**
@@ -62708,7 +64149,7 @@ class OnBehalfOfClient extends BaseClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -62815,7 +64256,7 @@ class UserFederatedIdentityCredentialClient extends BaseClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63079,7 +64520,7 @@ class ConfidentialClientApplication extends ClientApplication {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -63099,7 +64540,7 @@ function isIso8601(dateString) {
     return !isNaN(date.getTime()) && date.toISOString() === dateString;
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63140,7 +64581,7 @@ class HttpClientWithRetries {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63385,7 +64826,7 @@ BaseManagedIdentitySource.getValidatedEnvVariableUrlString = (envVariableStringN
     }
 };
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -63418,7 +64859,7 @@ class LinearRetryStrategy {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63462,7 +64903,7 @@ class DefaultManagedIdentityRetryPolicy {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63495,7 +64936,7 @@ class ManagedIdentityRequestParameters {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63598,7 +65039,7 @@ class AppService extends BaseManagedIdentitySource {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -63912,7 +65353,7 @@ class AzureArc extends BaseManagedIdentitySource {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64007,7 +65448,7 @@ class CloudShell extends BaseManagedIdentitySource {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
  * Licensed under the MIT License.
@@ -64044,7 +65485,7 @@ class ExponentialRetryStrategy {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64129,7 +65570,7 @@ class ImdsRetryPolicy {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64235,7 +65676,7 @@ class Imds extends BaseManagedIdentitySource {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64351,7 +65792,7 @@ class ServiceFabric extends BaseManagedIdentitySource {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64473,7 +65914,7 @@ class MachineLearning extends BaseManagedIdentitySource {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64540,7 +65981,7 @@ class ManagedIdentityClient {
     }
 }
 
-/*! @azure/msal-node v7.1.2 2026-10-27 */
+/*! @azure/msal-node v7.2.5 2026-12-18 */
 
 /*
  * Copyright (c) Microsoft Corporation. All rights reserved.
@@ -64880,7 +66321,7 @@ function isPrimitiveBody(value, mapperTypeName) {
         (typeof value === "string" ||
             typeof value === "number" ||
             typeof value === "boolean" ||
-            (mapperTypeName === null || mapperTypeName === void 0 ? void 0 : mapperTypeName.match(/^(Date|DateTime|DateTimeRfc1123|UnixTime|ByteArray|Base64Url)$/i)) !==
+            mapperTypeName?.match(/^(Date|DateTime|DateTimeRfc1123|UnixTime|ByteArray|Base64Url)$/i) !==
                 null ||
             value === undefined ||
             value === null));
@@ -64897,14 +66338,21 @@ function isPrimitiveBody(value, mapperTypeName) {
  * @internal
  */
 function handleNullableResponseAndWrappableBody(responseObject) {
-    const combinedHeadersAndBody = Object.assign(Object.assign({}, responseObject.headers), responseObject.body);
+    const combinedHeadersAndBody = {
+        ...responseObject.headers,
+        ...responseObject.body,
+    };
     if (responseObject.hasNullableType &&
         Object.getOwnPropertyNames(combinedHeadersAndBody).length === 0) {
         return responseObject.shouldWrapBody ? { body: null } : null;
     }
     else {
         return responseObject.shouldWrapBody
-            ? Object.assign(Object.assign({}, responseObject.headers), { body: responseObject.body }) : combinedHeadersAndBody;
+            ? {
+                ...responseObject.headers,
+                body: responseObject.body,
+            }
+            : combinedHeadersAndBody;
     }
 }
 /**
@@ -64916,29 +66364,35 @@ function handleNullableResponseAndWrappableBody(responseObject) {
  * @internal
  */
 function flattenResponse(fullResponse, responseSpec) {
-    var _a, _b;
     const parsedHeaders = fullResponse.parsedHeaders;
     // head methods never have a body, but we return a boolean set to body property
     // to indicate presence/absence of the resource
     if (fullResponse.request.method === "HEAD") {
-        return Object.assign(Object.assign({}, parsedHeaders), { body: fullResponse.parsedBody });
+        return {
+            ...parsedHeaders,
+            body: fullResponse.parsedBody,
+        };
     }
     const bodyMapper = responseSpec && responseSpec.bodyMapper;
-    const isNullable = Boolean(bodyMapper === null || bodyMapper === void 0 ? void 0 : bodyMapper.nullable);
-    const expectedBodyTypeName = bodyMapper === null || bodyMapper === void 0 ? void 0 : bodyMapper.type.name;
+    const isNullable = Boolean(bodyMapper?.nullable);
+    const expectedBodyTypeName = bodyMapper?.type.name;
     /** If the body is asked for, we look at the expected body type to handle it */
     if (expectedBodyTypeName === "Stream") {
-        return Object.assign(Object.assign({}, parsedHeaders), { blobBody: fullResponse.blobBody, readableStreamBody: fullResponse.readableStreamBody });
+        return {
+            ...parsedHeaders,
+            blobBody: fullResponse.blobBody,
+            readableStreamBody: fullResponse.readableStreamBody,
+        };
     }
     const modelProperties = (expectedBodyTypeName === "Composite" &&
         bodyMapper.type.modelProperties) ||
         {};
     const isPageableResponse = Object.keys(modelProperties).some((k) => modelProperties[k].serializedName === "");
     if (expectedBodyTypeName === "Sequence" || isPageableResponse) {
-        const arrayResponse = (_a = fullResponse.parsedBody) !== null && _a !== void 0 ? _a : [];
+        const arrayResponse = fullResponse.parsedBody ?? [];
         for (const key of Object.keys(modelProperties)) {
             if (modelProperties[key].serializedName) {
-                arrayResponse[key] = (_b = fullResponse.parsedBody) === null || _b === void 0 ? void 0 : _b[key];
+                arrayResponse[key] = fullResponse.parsedBody?.[key];
             }
         }
         if (parsedHeaders) {
@@ -64985,28 +66439,28 @@ const MapperTypeNames = {
     UnixTime: "UnixTime",
 };
 
-var state$1 = {};
+var stateCjs = {};
 
-var hasRequiredState;
+var hasRequiredStateCjs;
 
-function requireState () {
-	if (hasRequiredState) return state$1;
-	hasRequiredState = 1;
+function requireStateCjs () {
+	if (hasRequiredStateCjs) return stateCjs;
+	hasRequiredStateCjs = 1;
 	// Copyright (c) Microsoft Corporation.
 	// Licensed under the MIT License.
-	Object.defineProperty(state$1, "__esModule", { value: true });
-	state$1.state = void 0;
+	Object.defineProperty(stateCjs, "__esModule", { value: true });
+	stateCjs.state = void 0;
 	/**
 	 * Holds the singleton operationRequestMap, to be shared across CJS and ESM imports.
 	 */
-	state$1.state = {
+	stateCjs.state = {
 	    operationRequestMap: new WeakMap(),
 	};
 	
-	return state$1;
+	return stateCjs;
 }
 
-var stateExports = requireState();
+var stateCjsExports = requireStateCjs();
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
@@ -65015,7 +66469,7 @@ var stateExports = requireState();
 /**
  * Defines the shared state between CJS and ESM by re-exporting the CJS state.
  */
-const state = stateExports.state;
+const state = stateCjsExports.state;
 
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
@@ -65058,9 +66512,8 @@ function getOperationArgumentValueFromParameter(operationArguments, parameter, f
         if (parameterMapper.required) {
             value = {};
         }
-        for (const propertyName in parameterPath) {
+        for (const [propertyName, propertyPath] of Object.entries(parameterPath)) {
             const propertyMapper = parameterMapper.type.modelProperties[propertyName];
-            const propertyPath = parameterPath[propertyName];
             const propertyValue = getOperationArgumentValueFromParameter(operationArguments, {
                 parameterPath: propertyPath,
                 mapper: propertyMapper,
@@ -65069,7 +66522,12 @@ function getOperationArgumentValueFromParameter(operationArguments, parameter, f
                 if (!value) {
                     value = {};
                 }
-                value[propertyName] = propertyValue;
+                Object.defineProperty(value, propertyName, {
+                    value: propertyValue,
+                    enumerable: true,
+                    configurable: true,
+                    writable: true,
+                });
             }
         }
     }
@@ -65122,16 +66580,15 @@ const deserializationPolicyName = "deserializationPolicy";
  * This policy handles parsing out responses according to OperationSpecs on the request.
  */
 function deserializationPolicy(options = {}) {
-    var _a, _b, _c, _d, _e, _f, _g;
-    const jsonContentTypes = (_b = (_a = options.expectedContentTypes) === null || _a === void 0 ? void 0 : _a.json) !== null && _b !== void 0 ? _b : defaultJsonContentTypes;
-    const xmlContentTypes = (_d = (_c = options.expectedContentTypes) === null || _c === void 0 ? void 0 : _c.xml) !== null && _d !== void 0 ? _d : defaultXmlContentTypes;
+    const jsonContentTypes = options.expectedContentTypes?.json ?? defaultJsonContentTypes;
+    const xmlContentTypes = options.expectedContentTypes?.xml ?? defaultXmlContentTypes;
     const parseXML = options.parseXML;
     const serializerOptions = options.serializerOptions;
     const updatedOptions = {
         xml: {
-            rootName: (_e = serializerOptions === null || serializerOptions === void 0 ? void 0 : serializerOptions.xml.rootName) !== null && _e !== void 0 ? _e : "",
-            includeRoot: (_f = serializerOptions === null || serializerOptions === void 0 ? void 0 : serializerOptions.xml.includeRoot) !== null && _f !== void 0 ? _f : false,
-            xmlCharKey: (_g = serializerOptions === null || serializerOptions === void 0 ? void 0 : serializerOptions.xml.xmlCharKey) !== null && _g !== void 0 ? _g : XML_CHARKEY,
+            rootName: serializerOptions?.xml.rootName ?? "",
+            includeRoot: serializerOptions?.xml.includeRoot ?? false,
+            xmlCharKey: serializerOptions?.xml.xmlCharKey ?? XML_CHARKEY,
         },
     };
     return {
@@ -65146,13 +66603,13 @@ function getOperationResponseMap(parsedResponse) {
     let result;
     const request = parsedResponse.request;
     const operationInfo = getOperationRequestInfo(request);
-    const operationSpec = operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.operationSpec;
+    const operationSpec = operationInfo?.operationSpec;
     if (operationSpec) {
-        if (!(operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.operationResponseGetter)) {
+        if (!operationInfo?.operationResponseGetter) {
             result = operationSpec.responses[parsedResponse.status];
         }
         else {
-            result = operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.operationResponseGetter(operationSpec, parsedResponse);
+            result = operationInfo?.operationResponseGetter(operationSpec, parsedResponse);
         }
     }
     return result;
@@ -65160,7 +66617,7 @@ function getOperationResponseMap(parsedResponse) {
 function shouldDeserializeResponse(parsedResponse) {
     const request = parsedResponse.request;
     const operationInfo = getOperationRequestInfo(request);
-    const shouldDeserialize = operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.shouldDeserialize;
+    const shouldDeserialize = operationInfo?.shouldDeserialize;
     let result;
     if (shouldDeserialize === undefined) {
         result = true;
@@ -65179,7 +66636,7 @@ async function deserializeResponseBody(jsonContentTypes, xmlContentTypes, respon
         return parsedResponse;
     }
     const operationInfo = getOperationRequestInfo(parsedResponse.request);
-    const operationSpec = operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.operationSpec;
+    const operationSpec = operationInfo?.operationSpec;
     if (!operationSpec || !operationSpec.responses) {
         return parsedResponse;
     }
@@ -65230,7 +66687,6 @@ function isOperationSpecEmpty(operationSpec) {
         (expectedStatusCodes.length === 1 && expectedStatusCodes[0] === "default"));
 }
 function handleErrorResponse(parsedResponse, operationSpec, responseSpec, options) {
-    var _a, _b, _c, _d, _e;
     const isSuccessByStatus = 200 <= parsedResponse.status && parsedResponse.status < 300;
     const isExpectedStatusCode = isOperationSpecEmpty(operationSpec)
         ? isSuccessByStatus
@@ -65245,8 +66701,8 @@ function handleErrorResponse(parsedResponse, operationSpec, responseSpec, option
             return { error: null, shouldReturnResponse: false };
         }
     }
-    const errorResponseSpec = responseSpec !== null && responseSpec !== void 0 ? responseSpec : operationSpec.responses.default;
-    const initialErrorMessage = ((_a = parsedResponse.request.streamResponseStatusCodes) === null || _a === void 0 ? void 0 : _a.has(parsedResponse.status))
+    const errorResponseSpec = responseSpec ?? operationSpec.responses.default;
+    const initialErrorMessage = parsedResponse.request.streamResponseStatusCodes?.has(parsedResponse.status)
         ? `Unexpected status code: ${parsedResponse.status}`
         : parsedResponse.bodyAsText;
     const error = new RestError(initialErrorMessage, {
@@ -65258,11 +66714,11 @@ function handleErrorResponse(parsedResponse, operationSpec, responseSpec, option
     // and the parsed body doesn't look like an error object,
     // we should fail so we just throw the parsed response
     if (!errorResponseSpec &&
-        !(((_c = (_b = parsedResponse.parsedBody) === null || _b === void 0 ? void 0 : _b.error) === null || _c === void 0 ? void 0 : _c.code) && ((_e = (_d = parsedResponse.parsedBody) === null || _d === void 0 ? void 0 : _d.error) === null || _e === void 0 ? void 0 : _e.message))) {
+        !(parsedResponse.parsedBody?.error?.code && parsedResponse.parsedBody?.error?.message)) {
         throw error;
     }
-    const defaultBodyMapper = errorResponseSpec === null || errorResponseSpec === void 0 ? void 0 : errorResponseSpec.bodyMapper;
-    const defaultHeadersMapper = errorResponseSpec === null || errorResponseSpec === void 0 ? void 0 : errorResponseSpec.headersMapper;
+    const defaultBodyMapper = errorResponseSpec?.bodyMapper;
+    const defaultHeadersMapper = errorResponseSpec?.headersMapper;
     try {
         // If error response has a body, try to deserialize it using default body mapper.
         // Then try to extract error code & message from it
@@ -65301,8 +66757,7 @@ function handleErrorResponse(parsedResponse, operationSpec, responseSpec, option
     return { error, shouldReturnResponse: false };
 }
 async function parse(jsonContentTypes, xmlContentTypes, operationResponse, opts, parseXML) {
-    var _a;
-    if (!((_a = operationResponse.request.streamResponseStatusCodes) === null || _a === void 0 ? void 0 : _a.has(operationResponse.status)) &&
+    if (!operationResponse.request.streamResponseStatusCodes?.has(operationResponse.status) &&
         operationResponse.bodyAsText) {
         const text = operationResponse.bodyAsText;
         const contentType = operationResponse.headers.get("Content-Type") || "";
@@ -65347,8 +66802,7 @@ async function parse(jsonContentTypes, xmlContentTypes, operationResponse, opts,
  */
 function getStreamingResponseStatusCodes(operationSpec) {
     const result = new Set();
-    for (const statusCode in operationSpec.responses) {
-        const operationResponse = operationSpec.responses[statusCode];
+    for (const [statusCode, operationResponse] of Object.entries(operationSpec.responses)) {
         if (operationResponse.bodyMapper &&
             operationResponse.bodyMapper.type.name === MapperTypeNames.Stream) {
             result.add(Number(statusCode));
@@ -65391,10 +66845,10 @@ function serializationPolicy(options = {}) {
     const stringifyXML = options.stringifyXML;
     return {
         name: serializationPolicyName,
-        async sendRequest(request, next) {
+        sendRequest(request, next) {
             const operationInfo = getOperationRequestInfo(request);
-            const operationSpec = operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.operationSpec;
-            const operationArguments = operationInfo === null || operationInfo === void 0 ? void 0 : operationInfo.operationArguments;
+            const operationSpec = operationInfo?.operationSpec;
+            const operationArguments = operationInfo?.operationArguments;
             if (operationSpec && operationArguments) {
                 serializeHeaders(request, operationArguments, operationSpec);
                 serializeRequestBody(request, operationArguments, operationSpec, stringifyXML);
@@ -65407,7 +66861,6 @@ function serializationPolicy(options = {}) {
  * @internal
  */
 function serializeHeaders(request, operationArguments, operationSpec) {
-    var _a, _b;
     if (operationSpec.headerParameters) {
         for (const headerParameter of operationSpec.headerParameters) {
             let headerValue = getOperationArgumentValueFromParameter(operationArguments, headerParameter);
@@ -65426,7 +66879,7 @@ function serializeHeaders(request, operationArguments, operationSpec) {
             }
         }
     }
-    const customHeaders = (_b = (_a = operationArguments.options) === null || _a === void 0 ? void 0 : _a.requestOptions) === null || _b === void 0 ? void 0 : _b.customHeaders;
+    const customHeaders = operationArguments.options?.requestOptions?.customHeaders;
     if (customHeaders) {
         for (const customHeaderName of Object.keys(customHeaders)) {
             request.headers.set(customHeaderName, customHeaders[customHeaderName]);
@@ -65439,13 +66892,12 @@ function serializeHeaders(request, operationArguments, operationSpec) {
 function serializeRequestBody(request, operationArguments, operationSpec, stringifyXML = function () {
     throw new Error("XML serialization unsupported!");
 }) {
-    var _a, _b, _c, _d, _e;
-    const serializerOptions = (_a = operationArguments.options) === null || _a === void 0 ? void 0 : _a.serializerOptions;
+    const serializerOptions = operationArguments.options?.serializerOptions;
     const updatedOptions = {
         xml: {
-            rootName: (_b = serializerOptions === null || serializerOptions === void 0 ? void 0 : serializerOptions.xml.rootName) !== null && _b !== void 0 ? _b : "",
-            includeRoot: (_c = serializerOptions === null || serializerOptions === void 0 ? void 0 : serializerOptions.xml.includeRoot) !== null && _c !== void 0 ? _c : false,
-            xmlCharKey: (_d = serializerOptions === null || serializerOptions === void 0 ? void 0 : serializerOptions.xml.xmlCharKey) !== null && _d !== void 0 ? _d : XML_CHARKEY,
+            rootName: serializerOptions?.xml.rootName ?? "",
+            includeRoot: serializerOptions?.xml.includeRoot ?? false,
+            xmlCharKey: serializerOptions?.xml.xmlCharKey ?? XML_CHARKEY,
         },
     };
     const xmlCharKey = updatedOptions.xml.xmlCharKey;
@@ -65475,7 +66927,7 @@ function serializeRequestBody(request, operationArguments, operationSpec, string
                     }
                 }
                 else if (typeName === MapperTypeNames.String &&
-                    (((_e = operationSpec.contentType) === null || _e === void 0 ? void 0 : _e.match("text/plain")) || operationSpec.mediaType === "text")) {
+                    (operationSpec.contentType?.match("text/plain") || operationSpec.mediaType === "text")) {
                     // the String serializer has validated that request body is a string
                     // so just send the string.
                     return;
@@ -65486,7 +66938,7 @@ function serializeRequestBody(request, operationArguments, operationSpec, string
             }
         }
         catch (error) {
-            throw new Error(`Error "${error.message}" occurred in serializing the payload - ${JSON.stringify(serializedName, undefined, "  ")}.`);
+            throw new Error(`Error "${error.message}" occurred in serializing the payload - ${JSON.stringify(serializedName, undefined, "  ")}.`, { cause: error });
         }
     }
     else if (operationSpec.formDataParameters && operationSpec.formDataParameters.length > 0) {
@@ -65535,7 +66987,7 @@ function prepareXMLRootList(obj, elementName, xmlNamespaceKey, xmlNamespace) {
  * @param options - Options to customize the created pipeline.
  */
 function createClientPipeline(options = {}) {
-    const pipeline = createPipelineFromOptions(options !== null && options !== void 0 ? options : {});
+    const pipeline = createPipelineFromOptions(options ?? {});
     if (options.credentialOptions) {
         pipeline.addPolicy(bearerTokenAuthenticationPolicy({
             credential: options.credentialOptions.credential,
@@ -65609,9 +67061,8 @@ function replaceAll(input, replacements) {
     return result;
 }
 function calculateUrlReplacements(operationSpec, operationArguments, fallbackObject) {
-    var _a;
     const result = new Map();
-    if ((_a = operationSpec.urlParameters) === null || _a === void 0 ? void 0 : _a.length) {
+    if (operationSpec.urlParameters?.length) {
         for (const urlParameter of operationSpec.urlParameters) {
             let urlParameterValue = getOperationArgumentValueFromParameter(operationArguments, urlParameter, fallbackObject);
             const parameterPathString = getPathStringFromParameter(urlParameter);
@@ -65651,14 +67102,14 @@ function appendPath(url, pathToAppend) {
     else {
         newPath = newPath + pathToAppend;
     }
-    parsedUrl.pathname = newPath;
+    // Use Object.assign to bypass react-native's incorrect readonly URL.pathname declaration
+    Object.assign(parsedUrl, { pathname: newPath });
     return parsedUrl.toString();
 }
 function calculateQueryParameters(operationSpec, operationArguments, fallbackObject) {
-    var _a;
     const result = new Map();
     const sequenceParams = new Set();
-    if ((_a = operationSpec.queryParameters) === null || _a === void 0 ? void 0 : _a.length) {
+    if (operationSpec.queryParameters?.length) {
         for (const queryParameter of operationSpec.queryParameters) {
             if (queryParameter.mapper.type.name === "Sequence" && queryParameter.mapper.serializedName) {
                 sequenceParams.add(queryParameter.mapper.serializedName);
@@ -65803,20 +67254,41 @@ const logger$f = createClientLogger("core-client");
  */
 class ServiceClient {
     /**
+     * If specified, this is the base URI that requests will be made against for this ServiceClient.
+     * If it is not specified, then all OperationSpecs must contain a baseUrl property.
+     */
+    _endpoint;
+    /**
+     * The default request content type for the service.
+     * Used if no requestContentType is present on an OperationSpec.
+     */
+    _requestContentType;
+    /**
+     * Set to true if the request is sent over HTTP instead of HTTPS
+     */
+    _allowInsecureConnection;
+    /**
+     * The HTTP client that will be used to send requests.
+     */
+    _httpClient;
+    /**
+     * The pipeline used by this client to make requests
+     */
+    pipeline;
+    /**
      * The ServiceClient constructor
      * @param options - The service client options that govern the behavior of the client.
      */
     constructor(options = {}) {
-        var _a, _b;
         this._requestContentType = options.requestContentType;
-        this._endpoint = (_a = options.endpoint) !== null && _a !== void 0 ? _a : options.baseUri;
+        this._endpoint = options.endpoint ?? options.baseUri;
         if (options.baseUri) {
             logger$f.warning("The baseUri option for SDK Clients has been deprecated, please use endpoint instead.");
         }
         this._allowInsecureConnection = options.allowInsecureConnection;
         this._httpClient = options.httpClient || getCachedDefaultHttpClient();
         this.pipeline = options.pipeline || createDefaultPipeline(options);
-        if ((_b = options.additionalPolicies) === null || _b === void 0 ? void 0 : _b.length) {
+        if (options.additionalPolicies?.length) {
             for (const { policy, position } of options.additionalPolicies) {
                 // Sign happens after Retry and is commonly needed to occur
                 // before policies that intercept post-retry.
@@ -65830,7 +67302,7 @@ class ServiceClient {
     /**
      * Send the provided httpRequest.
      */
-    async sendRequest(request) {
+    sendRequest(request) {
         return this.pipeline.sendRequest(this._httpClient, request);
     }
     /**
@@ -65895,17 +67367,17 @@ class ServiceClient {
         try {
             const rawResponse = await this.sendRequest(request);
             const flatResponse = flattenResponse(rawResponse, operationSpec.responses[rawResponse.status]);
-            if (options === null || options === void 0 ? void 0 : options.onResponse) {
+            if (options?.onResponse) {
                 options.onResponse(rawResponse, flatResponse);
             }
             return flatResponse;
         }
         catch (error) {
-            if (typeof error === "object" && (error === null || error === void 0 ? void 0 : error.response)) {
+            if (typeof error === "object" && error?.response) {
                 const rawResponse = error.response;
                 const flatResponse = flattenResponse(rawResponse, operationSpec.responses[error.statusCode] || operationSpec.responses["default"]);
                 error.details = flatResponse;
-                if (options === null || options === void 0 ? void 0 : options.onResponse) {
+                if (options?.onResponse) {
                     options.onResponse(rawResponse, flatResponse, error);
                 }
             }
@@ -65918,7 +67390,10 @@ function createDefaultPipeline(options) {
     const credentialOptions = options.credential && credentialScopes
         ? { credentialScopes, credential: options.credential }
         : undefined;
-    return createClientPipeline(Object.assign(Object.assign({}, options), { credentialOptions }));
+    return createClientPipeline({
+        ...options,
+        credentialOptions,
+    });
 }
 function getCredentialScopes(options) {
     if (options.credentialScopes) {
@@ -65930,7 +67405,7 @@ function getCredentialScopes(options) {
     if (options.baseUri) {
         return `${options.baseUri}/.default`;
     }
-    if (options.credential && !options.credentialScopes) {
+    if (options.credential) {
         throw new Error(`When using credentials, the ServiceClientOptions must contain either a endpoint or a credentialScopes. Unable to create a bearerTokenAuthenticationPolicy`);
     }
     return undefined;
