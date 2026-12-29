@@ -2,7 +2,7 @@
 
 ## Build, test, lint
 
-Use Node 20 and install dependencies with:
+Use Node 24 and install dependencies with:
 
 ```bash
 pnpm install --frozen-lockfile
